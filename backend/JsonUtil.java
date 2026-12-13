@@ -322,7 +322,10 @@ public class JsonUtil {
             }
             String numStr = input.substring(start, pos);
             try {
-                return isFloat ? Double.parseDouble(numStr) : Long.parseLong(numStr);
+                if (isFloat) {
+                    return Double.parseDouble(numStr);
+                }
+                return Long.parseLong(numStr);
             } catch (NumberFormatException e) {
                 throw new IllegalArgumentException("Invalid number '" + numStr + "'.");
             }

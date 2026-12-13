@@ -9,28 +9,47 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.sql.SQLException;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
 /**
  * WebServer.java
- * Embedded Core Java HTTP server (zero external dependencies) that serves
- * the web frontend and exposes REST API endpoints backed by RailwayService.
+ * Embedded Java HTTP server that serves the web frontend and exposes
+ * REST API endpoints backed by RailwayService.
  */
 public class WebServer {
 
     private static final int DEFAULT_PORT = 8080;
 
-    public static void main(String[] args) throws IOException {
+    public static void main(String[] args) throws IOException, SQLException {
         int port = resolvePort(args);
         Path frontendDir = resolveFrontendDir();
 
-        RailwayService railwayService = new RailwayService();
-        DataStore.loadState(railwayService);
+        Path databasePath = JdbcDataStore.resolveDatabasePath();
 
         HttpServer server = HttpServer.create(new InetSocketAddress(port), 0);
+        RailwayService railwayService;
+        try {
+            railwayService = new RailwayService(databasePath);
+        } catch (IOException | SQLException | RuntimeException e) {
+            server.stop(0);
+            throw e;
+        }
+
         server.createContext("/api", new ApiHandler(railwayService));
         server.createContext("/", new StaticFileHandler(frontendDir));
-        server.setExecutor(Executors.newFixedThreadPool(8));
+        ExecutorService executor = Executors.newFixedThreadPool(8);
+        server.setExecutor(executor);
+        Runtime.getRuntime().addShutdownHook(new Thread(() -> {
+            server.stop(1);
+            executor.shutdown();
+            try {
+                railwayService.close();
+            } catch (SQLException e) {
+                System.err.println("Could not close the railway database: " + e.getMessage());
+            }
+        }, "railway-database-shutdown"));
         server.start();
 
         System.out.println("====================================================");
@@ -39,7 +58,8 @@ public class WebServer {
         System.out.println("  Web Frontend : http://localhost:" + port);
         System.out.println("  API Base URL : http://localhost:" + port + "/api");
         System.out.println("  Static Root  : " + frontendDir);
-        System.out.println("  Console Mode : java -cp out Main");
+        System.out.println("  Data Storage : JDBC (" + databasePath + ".mv.db)");
+        System.out.println("  Console Mode : java -cp target/railway-reservation.jar Main");
         System.out.println("====================================================");
     }
 

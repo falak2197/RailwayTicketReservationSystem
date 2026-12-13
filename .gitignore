@@ -1,1 +1,4 @@
 *.class
+/target/
+*.mv.db
+*.trace.db

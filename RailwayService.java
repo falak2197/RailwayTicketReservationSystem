@@ -1,19 +1,28 @@
 // RailwayService.java
 // Purpose: Connects all the managers together. Main.java talks only to this class.
 
+import java.io.IOException;
+import java.nio.file.Path;
+import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.Scanner;
 
-public class RailwayService {
+public class RailwayService implements AutoCloseable {
 
-    private TrainManager trainManager;
-    private BookingManager bookingManager;
-    private PassengerManager webPassengerManager;
+    private final TrainManager trainManager;
+    private final BookingManager bookingManager;
+    private final PassengerManager passengerManager;
+    private final JdbcDataStore dataStore;
 
-    public RailwayService() {
+    public RailwayService() throws IOException, SQLException {
+        this(JdbcDataStore.resolveDatabasePath());
+    }
+
+    RailwayService(Path databasePath) throws IOException, SQLException {
         trainManager = new TrainManager();
         bookingManager = new BookingManager();
-        webPassengerManager = new PassengerManager(new Scanner(""));
+        passengerManager = new PassengerManager(new Scanner(""));
+        dataStore = JdbcDataStore.open(databasePath, this);
     }
 
     // 1. View All Trains
@@ -166,18 +175,18 @@ public class RailwayService {
         }
 
         // Passenger module asks for the count and all details itself
-        PassengerManager passengerManager = new PassengerManager(scanner);
-        passengerManager.collectPassengers();
+        passengerManager.collectPassengers(scanner);
         ArrayList<Passenger> passengers = passengerManager.getPassengers();
 
         try {
-            // BookingManager checks seats, calculates fare, makes the PNR and saves
-            Booking booking = bookingManager.createBooking(train, passengers);
+            Booking booking = createBooking(trainNumber, passengers);
 
             System.out.println("\nBOOKING CONFIRMED!\n");
             bookingManager.displayBookingDetails(booking);
         } catch (IllegalArgumentException e) {
             System.out.println("Booking failed: " + e.getMessage());
+        } catch (SQLException e) {
+            System.err.println("Booking failed: could not save the booking to the database.");
         }
     }
 
@@ -212,15 +221,15 @@ public class RailwayService {
         String answer = scanner.nextLine().trim();
 
         if (answer.equalsIgnoreCase("Y")) {
-            boolean restored = booking.getTrain().cancelSeats(booking.getPassengers().size());
-            if (!restored) {
-                System.out.println("Cancellation failed: unable to restore seats safely.");
-                return;
+            try {
+                cancelTicket(pnr.longValue());
+                System.out.println("\nTicket Cancelled Successfully!");
+                System.out.println("Available Seats Updated!");
+            } catch (IllegalStateException e) {
+                System.out.println("Cancellation failed: " + e.getMessage());
+            } catch (SQLException e) {
+                System.err.println("Cancellation failed: could not save the cancellation to the database.");
             }
-            booking.setBookingStatus("CANCELLED");
-
-            System.out.println("\nTicket Cancelled Successfully!");
-            System.out.println("Available Seats Updated!");
         } else if (answer.equalsIgnoreCase("N")) {
             System.out.println("Cancellation aborted.");
         } else {
@@ -254,7 +263,7 @@ public class RailwayService {
     }
 
     // ------------------------------------------------------------
-    // Web API Integration Methods (reuse existing managers & logic)
+    // Shared reservation operations
     // ------------------------------------------------------------
 
     public ArrayList<Train> getAllTrains() {
@@ -277,11 +286,11 @@ public class RailwayService {
         return bookingManager.calculateTotalFare(train, passengerCount);
     }
 
-    public PassengerManager getWebPassengerManager() {
-        return webPassengerManager;
+    public PassengerManager getPassengerManager() {
+        return passengerManager;
     }
 
-    public Booking createBooking(int trainNumber, ArrayList<Passenger> passengers) {
+    public Booking createBooking(int trainNumber, ArrayList<Passenger> passengers) throws SQLException {
         Train train = trainManager.findTrainByNumber(trainNumber);
         if (train == null) {
             throw new IllegalArgumentException("Train not found.");
@@ -289,14 +298,23 @@ public class RailwayService {
         if (train.getAvailableSeats() == 0) {
             throw new IllegalArgumentException("Sorry, this train is full.");
         }
-        return bookingManager.createBooking(train, passengers);
+        int previousSeats = train.getAvailableSeats();
+        Booking booking = bookingManager.createBooking(train, passengers);
+        try {
+            dataStore.saveBooking(booking, previousSeats);
+        } catch (SQLException | RuntimeException e) {
+            bookingManager.getBookings().remove(booking);
+            train.setAvailableSeats(previousSeats);
+            throw e;
+        }
+        return booking;
     }
 
     public Booking findBookingByPnr(long pnr) {
         return bookingManager.findBooking(pnr);
     }
 
-    public Booking cancelTicket(long pnr) {
+    public Booking cancelTicket(long pnr) throws SQLException {
         Booking booking = bookingManager.findBooking(pnr);
         if (booking == null) {
             throw new IllegalArgumentException("Booking not found!");
@@ -304,15 +322,33 @@ public class RailwayService {
         if ("CANCELLED".equalsIgnoreCase(booking.getBookingStatus())) {
             throw new IllegalStateException("This ticket is already cancelled.");
         }
-        int seatsToRestore = booking.getPassengers().size();
-        if (!booking.getTrain().cancelSeats(seatsToRestore)) {
+        Train train = booking.getTrain();
+        int previousSeats = train.getAvailableSeats();
+        String previousStatus = booking.getBookingStatus();
+        if (!train.cancelSeats(booking.getPassengers().size())) {
             throw new IllegalStateException("Unable to restore seats for this booking.");
         }
         booking.setBookingStatus("CANCELLED");
+        try {
+            dataStore.saveCancellation(booking, previousSeats);
+        } catch (SQLException | RuntimeException e) {
+            booking.setBookingStatus(previousStatus);
+            train.setAvailableSeats(previousSeats);
+            throw e;
+        }
         return booking;
+    }
+
+    long saveContactMessage(String name, String email, String subject, String message) throws SQLException {
+        return dataStore.saveContactMessage(name, email, subject, message);
     }
 
     public ArrayList<Booking> getAllBookings() {
         return bookingManager.getBookings();
+    }
+
+    @Override
+    public void close() throws SQLException {
+        dataStore.close();
     }
 }

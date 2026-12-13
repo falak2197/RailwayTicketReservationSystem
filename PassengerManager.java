@@ -32,6 +32,10 @@ public class PassengerManager {
     // Main flow: ask count, then collect every passenger's details
     // ---------------------------------------------------------------
     public void collectPassengers() {
+        collectPassengers(scanner);
+    }
+
+    void collectPassengers(Scanner inputScanner) {
         // Start a fresh list for this booking (IDs keep increasing, so they stay unique)
         passengers.clear();
 
@@ -40,17 +44,17 @@ public class PassengerManager {
         System.out.println("========================================");
         System.out.println();
 
-        int count = readPassengerCount();
+        int count = readPassengerCount(inputScanner);
 
         for (int i = 1; i <= count; i++) {
             System.out.println();
             System.out.println("Passenger " + i + " Details:");
             System.out.println();
 
-            String name = readName();
-            int age = readAge();
-            String gender = readGender();
-            String phone = readPhoneNumber();
+            String name = readName(inputScanner);
+            int age = readAge(inputScanner);
+            String gender = readGender(inputScanner);
+            String phone = readPhoneNumber(inputScanner);
 
             // All inputs are valid at this point, so create the object
             Passenger passenger = new Passenger(nextPassengerId, name, age, gender, phone);
@@ -65,10 +69,10 @@ public class PassengerManager {
     // ---------------------------------------------------------------
     // Input helpers: each one loops until the user enters valid data
     // ---------------------------------------------------------------
-    private int readPassengerCount() {
+    private int readPassengerCount(Scanner inputScanner) {
         while (true) {
             System.out.print("Enter number of passengers: ");
-            String input = scanner.nextLine().trim();
+            String input = inputScanner.nextLine().trim();
             try {
                 int count = Integer.parseInt(input);
                 if (PassengerValidator.isValidPassengerCount(count)) {
@@ -82,10 +86,10 @@ public class PassengerManager {
         }
     }
 
-    private String readName() {
+    private String readName(Scanner inputScanner) {
         while (true) {
             System.out.print("Enter Name: ");
-            String name = scanner.nextLine();
+            String name = inputScanner.nextLine();
             if (PassengerValidator.isValidName(name)) {
                 return name.trim();
             }
@@ -93,10 +97,10 @@ public class PassengerManager {
         }
     }
 
-    private int readAge() {
+    private int readAge(Scanner inputScanner) {
         while (true) {
             System.out.print("Enter Age: ");
-            String input = scanner.nextLine().trim();
+            String input = inputScanner.nextLine().trim();
             try {
                 int age = Integer.parseInt(input);
                 if (PassengerValidator.isValidAge(age)) {
@@ -110,10 +114,10 @@ public class PassengerManager {
         }
     }
 
-    private String readGender() {
+    private String readGender(Scanner inputScanner) {
         while (true) {
             System.out.print("Enter Gender: ");
-            String gender = scanner.nextLine();
+            String gender = inputScanner.nextLine();
             if (PassengerValidator.isValidGender(gender)) {
                 return formatGender(gender);
             }
@@ -121,10 +125,10 @@ public class PassengerManager {
         }
     }
 
-    private String readPhoneNumber() {
+    private String readPhoneNumber(Scanner inputScanner) {
         while (true) {
             System.out.print("Enter Phone Number: ");
-            String phone = scanner.nextLine().trim();
+            String phone = inputScanner.nextLine().trim();
             if (PassengerValidator.isValidPhoneNumber(phone)) {
                 return phone;
             }

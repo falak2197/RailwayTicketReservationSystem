@@ -9,6 +9,7 @@ import java.io.OutputStream;
 import java.io.UnsupportedEncodingException;
 import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
+import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
@@ -130,35 +131,40 @@ public class ApiHandler implements HttpHandler {
 
     private void handleGetTrainByNumber(HttpExchange exchange, String trainNumberStr) throws IOException {
         int trainNumber = parseTrainNumber(trainNumberStr);
-        Train train;
+        String json = null;
         synchronized (lock) {
-            train = railwayService.findTrainByNumber(trainNumber);
+            Train train = railwayService.findTrainByNumber(trainNumber);
+            if (train != null) {
+                json = JsonUtil.trainToJson(train);
+            }
         }
-        if (train == null) {
+        if (json == null) {
             sendJson(exchange, 404, JsonUtil.errorToJson("Train not found."));
             return;
         }
-        sendJson(exchange, 200, JsonUtil.trainToJson(train));
+        sendJson(exchange, 200, json);
     }
 
     private void handleCheckSeatAvailability(HttpExchange exchange, String trainNumberStr) throws IOException {
         int trainNumber = parseTrainNumber(trainNumberStr);
-        Train train;
+        String json = null;
         synchronized (lock) {
-            train = railwayService.findTrainByNumber(trainNumber);
+            Train train = railwayService.findTrainByNumber(trainNumber);
+            if (train != null) {
+                int availableSeats = train.getAvailableSeats();
+                json = "{"
+                        + "\"trainNumber\":" + train.getTrainNumber() + ","
+                        + "\"trainName\":\"" + JsonUtil.escape(train.getTrainName()) + "\","
+                        + "\"totalSeats\":" + train.getTotalSeats() + ","
+                        + "\"availableSeats\":" + availableSeats + ","
+                        + "\"bookedSeats\":" + (train.getTotalSeats() - availableSeats)
+                        + "}";
+            }
         }
-        if (train == null) {
+        if (json == null) {
             sendJson(exchange, 404, JsonUtil.errorToJson("Train not found."));
             return;
         }
-        int bookedSeats = train.getTotalSeats() - train.getAvailableSeats();
-        String json = "{"
-                + "\"trainNumber\":" + train.getTrainNumber() + ","
-                + "\"trainName\":\"" + JsonUtil.escape(train.getTrainName()) + "\","
-                + "\"totalSeats\":" + train.getTotalSeats() + ","
-                + "\"availableSeats\":" + train.getAvailableSeats() + ","
-                + "\"bookedSeats\":" + bookedSeats
-                + "}";
         sendJson(exchange, 200, json);
     }
 
@@ -203,7 +209,7 @@ public class ApiHandler implements HttpHandler {
     }
 
     @SuppressWarnings("unchecked")
-    private void handleCreateBooking(HttpExchange exchange) throws IOException {
+    private void handleCreateBooking(HttpExchange exchange) throws IOException, SQLException {
         String body = readRequestBody(exchange.getRequestBody());
         Map<String, Object> payload = JsonUtil.parseObject(body);
 
@@ -218,7 +224,7 @@ public class ApiHandler implements HttpHandler {
             throw new IllegalArgumentException("At least one passenger is required.");
         }
 
-        Booking booking;
+        String json;
         synchronized (lock) {
             Train train = railwayService.findTrainByNumber(trainNumber);
             if (train == null) {
@@ -233,7 +239,7 @@ public class ApiHandler implements HttpHandler {
                         + train.getAvailableSeats() + " seat(s) available.");
             }
 
-            PassengerManager pm = railwayService.getWebPassengerManager();
+            PassengerManager pm = railwayService.getPassengerManager();
             pm.clearPassengers();
 
             for (int i = 0; i < passengerItems.size(); i++) {
@@ -255,42 +261,45 @@ public class ApiHandler implements HttpHandler {
             }
 
             ArrayList<Passenger> validatedPassengers = pm.getPassengers();
-            booking = railwayService.createBooking(trainNumber, validatedPassengers);
-            DataStore.saveState(railwayService);
+            Booking booking = railwayService.createBooking(trainNumber, validatedPassengers);
+            json = JsonUtil.bookingToJson(booking);
         }
 
-        sendJson(exchange, 201, JsonUtil.bookingToJson(booking));
+        sendJson(exchange, 201, json);
     }
 
     private void handleGetBookingByPnr(HttpExchange exchange, String pnrStr) throws IOException {
         long pnr = parsePnr(pnrStr);
-        Booking booking;
+        String json = null;
         synchronized (lock) {
-            booking = railwayService.findBookingByPnr(pnr);
+            Booking booking = railwayService.findBookingByPnr(pnr);
+            if (booking != null) {
+                json = JsonUtil.bookingToJson(booking);
+            }
         }
-        if (booking == null) {
+        if (json == null) {
             sendJson(exchange, 404, JsonUtil.errorToJson("Booking not found!"));
             return;
         }
-        sendJson(exchange, 200, JsonUtil.bookingToJson(booking));
+        sendJson(exchange, 200, json);
     }
 
-    private void handleCancelBooking(HttpExchange exchange, String pnrStr) throws IOException {
+    private void handleCancelBooking(HttpExchange exchange, String pnrStr) throws IOException, SQLException {
         long pnr = parsePnr(pnrStr);
-        Booking cancelledBooking;
+        String bookingJson;
         synchronized (lock) {
             Booking existing = railwayService.findBookingByPnr(pnr);
             if (existing == null) {
                 sendJson(exchange, 404, JsonUtil.errorToJson("Booking not found!"));
                 return;
             }
-            cancelledBooking = railwayService.cancelTicket(pnr);
-            DataStore.saveState(railwayService);
+            Booking cancelledBooking = railwayService.cancelTicket(pnr);
+            bookingJson = JsonUtil.bookingToJson(cancelledBooking);
         }
 
         String json = "{"
                 + "\"message\":\"Ticket Cancelled Successfully! Available Seats Updated!\","
-                + "\"booking\":" + JsonUtil.bookingToJson(cancelledBooking)
+                + "\"booking\":" + bookingJson
                 + "}";
         sendJson(exchange, 200, json);
     }
@@ -303,7 +312,7 @@ public class ApiHandler implements HttpHandler {
         sendJson(exchange, 200, json);
     }
 
-    private void handleContactSubmission(HttpExchange exchange) throws IOException {
+    private void handleContactSubmission(HttpExchange exchange) throws IOException, SQLException {
         String body = readRequestBody(exchange.getRequestBody());
         Map<String, Object> payload = JsonUtil.parseObject(body);
 
@@ -327,7 +336,7 @@ public class ApiHandler implements HttpHandler {
 
         long ticketId;
         synchronized (lock) {
-            ticketId = DataStore.saveContactMessage(name, email, subject, message);
+            ticketId = railwayService.saveContactMessage(name, email, subject, message);
         }
 
         String json = "{"

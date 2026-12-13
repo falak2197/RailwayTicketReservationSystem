@@ -1,14 +1,21 @@
 // Main.java
 // Purpose: Entry point. Shows a console menu and calls RailwayService.
 
+import java.io.IOException;
+import java.sql.SQLException;
 import java.util.InputMismatchException;
 import java.util.Scanner;
 
 public class Main {
 
-    public static void main(String[] args) {
-        Scanner scanner = new Scanner(System.in);
-        RailwayService service = new RailwayService();
+    public static void main(String[] args) throws IOException, SQLException {
+        try (Scanner scanner = new Scanner(System.in);
+             RailwayService service = new RailwayService()) {
+            runMenu(scanner, service);
+        }
+    }
+
+    private static void runMenu(Scanner scanner, RailwayService service) {
         boolean running = true;
 
         while (running) {
@@ -51,6 +58,5 @@ public class Main {
                 scanner.nextLine(); // clear the invalid input
             }
         }
-        scanner.close();
     }
 }
