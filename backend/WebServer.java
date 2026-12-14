@@ -30,14 +30,17 @@ public class WebServer {
 
         HttpServer server = HttpServer.create(new InetSocketAddress(port), 0);
         RailwayService railwayService;
+        AccountService accountService;
         try {
+            accountService = new AccountService(databasePath);
             railwayService = new RailwayService(databasePath);
         } catch (IOException | SQLException | RuntimeException e) {
             server.stop(0);
             throw e;
         }
 
-        server.createContext("/api", new ApiHandler(railwayService));
+        server.createContext("/api/auth", accountService);
+        server.createContext("/api", new ApiHandler(railwayService, accountService));
         server.createContext("/", new StaticFileHandler(frontendDir));
         ExecutorService executor = Executors.newFixedThreadPool(8);
         server.setExecutor(executor);

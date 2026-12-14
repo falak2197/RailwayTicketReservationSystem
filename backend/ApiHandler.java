@@ -7,13 +7,17 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.io.UnsupportedEncodingException;
+import java.net.InetAddress;
 import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
 import java.sql.SQLException;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
+import java.util.StringJoiner;
 
 /**
  * ApiHandler.java
@@ -22,29 +26,45 @@ import java.util.Map;
  */
 public class ApiHandler implements HttpHandler {
 
-    private final RailwayService railwayService;
-    private final Object lock = new Object();
+    private static final String BOOKINGS_PATH = "/api/bookings";
+    private static final String BOOKING_NOT_FOUND = "Booking not found.";
+    private static final Duration CLAIM_WINDOW = Duration.ofMinutes(15);
 
-    public ApiHandler(RailwayService railwayService) {
+    private final RailwayService railwayService;
+    private final AccountService accountService;
+    private final Object lock = new Object();
+    private final AccountService.AttemptLimiter<Long> claimsByAccount = new AccountService.AttemptLimiter<>(10, CLAIM_WINDOW);
+    private final AccountService.AttemptLimiter<InetAddress> claimsByAddress = new AccountService.AttemptLimiter<>(40, CLAIM_WINDOW);
+
+    public ApiHandler(RailwayService railwayService, AccountService accountService) {
         this.railwayService = railwayService;
+        this.accountService = accountService;
     }
 
     @Override
     public void handle(HttpExchange exchange) throws IOException {
-        addCorsHeaders(exchange.getResponseHeaders());
+        String path = normalizePath(exchange.getRequestURI().getPath());
+        boolean bookingRoute = BOOKINGS_PATH.equals(path) || path.startsWith(BOOKINGS_PATH + "/");
+        exchange.getResponseHeaders().set("X-Content-Type-Options", "nosniff");
+        if (bookingRoute) {
+            exchange.getResponseHeaders().set("Cache-Control", "no-store");
+        } else {
+            addCorsHeaders(exchange.getResponseHeaders());
+        }
 
-        String method = exchange.getRequestMethod().toUpperCase();
+        String method = exchange.getRequestMethod().toUpperCase(Locale.ROOT);
         if ("OPTIONS".equals(method)) {
             exchange.sendResponseHeaders(204, -1);
             exchange.close();
             return;
         }
 
-        String rawPath = exchange.getRequestURI().getPath();
-        String path = normalizePath(rawPath);
-        Map<String, String> query = parseQueryParams(exchange.getRequestURI().getRawQuery());
-
         try {
+            if (bookingRoute) {
+                handleBookingRoutes(exchange, method, path);
+                return;
+            }
+            Map<String, String> query = parseQueryParams(exchange.getRequestURI().getRawQuery());
             if ("GET".equals(method) && "/api/trains".equals(path)) {
                 handleGetAllTrains(exchange);
                 return;
@@ -55,14 +75,6 @@ public class ApiHandler implements HttpHandler {
             }
             if ("GET".equals(method) && "/api/fare".equals(path)) {
                 handleCalculateFare(exchange, query);
-                return;
-            }
-            if ("GET".equals(method) && "/api/bookings".equals(path)) {
-                handleGetAllBookings(exchange);
-                return;
-            }
-            if ("POST".equals(method) && "/api/bookings".equals(path)) {
-                handleCreateBooking(exchange);
                 return;
             }
             if ("POST".equals(method) && "/api/contact".equals(path)) {
@@ -80,15 +92,7 @@ public class ApiHandler implements HttpHandler {
                     return;
                 }
                 if ("GET".equals(method) && parts.length == 3 && "trains".equals(parts[0]) && "availability".equals(parts[2])) {
-                    handleCheckSeatAvailability(exchange, parts[1]);
-                    return;
-                }
-                if ("GET".equals(method) && parts.length == 2 && "bookings".equals(parts[0])) {
-                    handleGetBookingByPnr(exchange, parts[1]);
-                    return;
-                }
-                if ("POST".equals(method) && parts.length == 3 && "bookings".equals(parts[0]) && "cancel".equals(parts[2])) {
-                    handleCancelBooking(exchange, parts[1]);
+                    handleGetTrainByNumber(exchange, parts[1]);
                     return;
                 }
             }
@@ -99,15 +103,56 @@ public class ApiHandler implements HttpHandler {
         } catch (IllegalStateException e) {
             sendJson(exchange, 409, JsonUtil.errorToJson(e.getMessage()));
         } catch (Exception e) {
-            e.printStackTrace();
+            if (bookingRoute) {
+                System.err.println("Booking request failed: " + e.getClass().getSimpleName());
+            } else {
+                e.printStackTrace();
+            }
             sendJson(exchange, 500, JsonUtil.errorToJson("Internal server error."));
+        }
+    }
+
+    private void handleBookingRoutes(HttpExchange exchange, String method, String path) throws IOException, SQLException {
+        Long accountId = accountService.getAuthenticatedAccountId(exchange);
+        String expectedAccount = exchange.getRequestHeaders().getFirst("X-RailReserve-Account");
+        if (accountId == null || (expectedAccount != null && !accountId.toString().equals(expectedAccount))) {
+            sendJson(exchange, 401, JsonUtil.errorToJson("Sign in to manage your bookings."));
+            return;
+        }
+        boolean isPost = "POST".equals(method);
+        if (isPost && !AccountService.isSameOrigin(exchange)) {
+            sendJson(exchange, 403, JsonUtil.errorToJson("Request origin is not allowed."));
+            return;
+        }
+
+        if (BOOKINGS_PATH.equals(path) && "GET".equals(method)) {
+            handleGetAllBookings(exchange, accountId);
+        } else if (isPost && (BOOKINGS_PATH.equals(path) || (BOOKINGS_PATH + "/claim").equals(path))) {
+            if (!hasJsonContentType(exchange)) {
+                sendJson(exchange, 415, JsonUtil.errorToJson("Use application/json for this request."));
+            } else if (BOOKINGS_PATH.equals(path)) {
+                handleCreateBooking(exchange, accountId);
+            } else {
+                handleClaimBooking(exchange, accountId);
+            }
+        } else if (path.startsWith(BOOKINGS_PATH + "/")) {
+            String[] parts = path.substring(BOOKINGS_PATH.length() + 1).split("/", -1);
+            if ("GET".equals(method) && parts.length == 1) {
+                handleGetBookingByPnr(exchange, parts[0], accountId);
+            } else if (isPost && parts.length == 2 && "cancel".equals(parts[1])) {
+                handleCancelBooking(exchange, parts[0], accountId);
+            } else {
+                sendJson(exchange, 404, JsonUtil.errorToJson("API endpoint not found."));
+            }
+        } else {
+            sendJson(exchange, 404, JsonUtil.errorToJson("API endpoint not found."));
         }
     }
 
     private void handleGetAllTrains(HttpExchange exchange) throws IOException {
         String json;
         synchronized (lock) {
-            json = JsonUtil.trainsToJson(railwayService.getAllTrains());
+            json = JsonUtil.trainsToJson(railwayService.getAllTrains(), railwayService::countWaitlistedBookings);
         }
         sendJson(exchange, 200, json);
     }
@@ -124,7 +169,7 @@ public class ApiHandler implements HttpHandler {
         String json;
         synchronized (lock) {
             ArrayList<Train> matches = railwayService.searchTrains(source, destination);
-            json = JsonUtil.trainsToJson(matches);
+            json = JsonUtil.trainsToJson(matches, railwayService::countWaitlistedBookings);
         }
         sendJson(exchange, 200, json);
     }
@@ -135,30 +180,7 @@ public class ApiHandler implements HttpHandler {
         synchronized (lock) {
             Train train = railwayService.findTrainByNumber(trainNumber);
             if (train != null) {
-                json = JsonUtil.trainToJson(train);
-            }
-        }
-        if (json == null) {
-            sendJson(exchange, 404, JsonUtil.errorToJson("Train not found."));
-            return;
-        }
-        sendJson(exchange, 200, json);
-    }
-
-    private void handleCheckSeatAvailability(HttpExchange exchange, String trainNumberStr) throws IOException {
-        int trainNumber = parseTrainNumber(trainNumberStr);
-        String json = null;
-        synchronized (lock) {
-            Train train = railwayService.findTrainByNumber(trainNumber);
-            if (train != null) {
-                int availableSeats = train.getAvailableSeats();
-                json = "{"
-                        + "\"trainNumber\":" + train.getTrainNumber() + ","
-                        + "\"trainName\":\"" + JsonUtil.escape(train.getTrainName()) + "\","
-                        + "\"totalSeats\":" + train.getTotalSeats() + ","
-                        + "\"availableSeats\":" + availableSeats + ","
-                        + "\"bookedSeats\":" + (train.getTotalSeats() - availableSeats)
-                        + "}";
+                json = JsonUtil.trainToJson(train, railwayService.countWaitlistedBookings(train));
             }
         }
         if (json == null) {
@@ -209,11 +231,14 @@ public class ApiHandler implements HttpHandler {
     }
 
     @SuppressWarnings("unchecked")
-    private void handleCreateBooking(HttpExchange exchange) throws IOException, SQLException {
-        String body = readRequestBody(exchange.getRequestBody());
-        Map<String, Object> payload = JsonUtil.parseObject(body);
+    private void handleCreateBooking(HttpExchange exchange, long accountId) throws IOException, SQLException {
+        Map<String, Object> payload = readBookingPayload(exchange, 256 * 1024);
 
         int trainNumber = extractInt(payload.get("trainNumber"), "Invalid train number.");
+        Object waitlistOption = payload.get("allowWaitlist");
+        if (waitlistOption != null && !(waitlistOption instanceof Boolean)) {
+            throw new IllegalArgumentException("allowWaitlist must be true or false.");
+        }
         Object rawPassengers = payload.get("passengers");
         if (!(rawPassengers instanceof List)) {
             throw new IllegalArgumentException("At least one passenger is required.");
@@ -231,14 +256,6 @@ public class ApiHandler implements HttpHandler {
                 sendJson(exchange, 404, JsonUtil.errorToJson("Train not found."));
                 return;
             }
-            if (train.getAvailableSeats() == 0) {
-                throw new IllegalArgumentException("Sorry, this train is full.");
-            }
-            if (passengerItems.size() > train.getAvailableSeats()) {
-                throw new IllegalArgumentException("Not enough seats! Only "
-                        + train.getAvailableSeats() + " seat(s) available.");
-            }
-
             PassengerManager pm = railwayService.getPassengerManager();
             pm.clearPassengers();
 
@@ -261,55 +278,95 @@ public class ApiHandler implements HttpHandler {
             }
 
             ArrayList<Passenger> validatedPassengers = pm.getPassengers();
-            Booking booking = railwayService.createBooking(trainNumber, validatedPassengers);
-            json = JsonUtil.bookingToJson(booking);
+            Booking booking = railwayService.createBooking(trainNumber, validatedPassengers,
+                    Boolean.TRUE.equals(waitlistOption), accountId);
+            json = bookingToJson(booking);
         }
 
         sendJson(exchange, 201, json);
     }
 
-    private void handleGetBookingByPnr(HttpExchange exchange, String pnrStr) throws IOException {
+    private void handleGetBookingByPnr(HttpExchange exchange, String pnrStr, long accountId) throws IOException {
         long pnr = parsePnr(pnrStr);
         String json = null;
         synchronized (lock) {
-            Booking booking = railwayService.findBookingByPnr(pnr);
+            Booking booking = railwayService.findBookingByPnr(pnr, accountId);
             if (booking != null) {
-                json = JsonUtil.bookingToJson(booking);
+                json = bookingToJson(booking);
             }
         }
         if (json == null) {
-            sendJson(exchange, 404, JsonUtil.errorToJson("Booking not found!"));
+            sendJson(exchange, 404, JsonUtil.errorToJson(BOOKING_NOT_FOUND));
             return;
         }
         sendJson(exchange, 200, json);
     }
 
-    private void handleCancelBooking(HttpExchange exchange, String pnrStr) throws IOException, SQLException {
+    private void handleCancelBooking(HttpExchange exchange, String pnrStr, long accountId) throws IOException, SQLException {
         long pnr = parsePnr(pnrStr);
         String bookingJson;
+        String message;
         synchronized (lock) {
-            Booking existing = railwayService.findBookingByPnr(pnr);
+            Booking existing = railwayService.findBookingByPnr(pnr, accountId);
             if (existing == null) {
-                sendJson(exchange, 404, JsonUtil.errorToJson("Booking not found!"));
+                sendJson(exchange, 404, JsonUtil.errorToJson(BOOKING_NOT_FOUND));
                 return;
             }
-            Booking cancelledBooking = railwayService.cancelTicket(pnr);
-            bookingJson = JsonUtil.bookingToJson(cancelledBooking);
+            message = Booking.WAITLISTED.equals(existing.getBookingStatus())
+                    ? "Waitlist request cancelled." : "Ticket cancelled.";
+            Booking cancelledBooking = railwayService.cancelTicket(pnr, accountId);
+            bookingJson = bookingToJson(cancelledBooking);
         }
 
         String json = "{"
-                + "\"message\":\"Ticket Cancelled Successfully! Available Seats Updated!\","
+                + "\"message\":\"" + message + "\","
                 + "\"booking\":" + bookingJson
                 + "}";
         sendJson(exchange, 200, json);
     }
 
-    private void handleGetAllBookings(HttpExchange exchange) throws IOException {
-        String json;
+    private void handleClaimBooking(HttpExchange exchange, long accountId) throws IOException, SQLException {
+        Map<String, Object> payload = readBookingPayload(exchange, 4096);
+        String pnr = String.valueOf(payload.get("pnrNumber")).trim();
+        Object rawPhone = payload.get("phoneNumber");
+        String phone = rawPhone instanceof String ? ((String) rawPhone).trim() : null;
+        if (!pnr.matches("[0-9]{10}") || !PassengerValidator.isValidPhoneNumber(phone)) {
+            throw new IllegalArgumentException("Enter the 10-digit PNR and passenger phone number.");
+        }
+        if (!claimsByAccount.tryAcquire(accountId)
+                || !claimsByAddress.tryAcquire(exchange.getRemoteAddress().getAddress())) {
+            exchange.getResponseHeaders().set("Retry-After", Long.toString(CLAIM_WINDOW.getSeconds()));
+            sendJson(exchange, 429, JsonUtil.errorToJson("Too many claim attempts. Try again later."));
+            return;
+        }
+
+        String json = null;
         synchronized (lock) {
-            json = JsonUtil.bookingsToJson(railwayService.getAllBookings());
+            Booking booking = railwayService.claimBooking(Long.parseLong(pnr), phone, accountId);
+            if (booking != null) {
+                json = bookingToJson(booking);
+            }
+        }
+        if (json == null) {
+            sendJson(exchange, 404, JsonUtil.errorToJson(BOOKING_NOT_FOUND));
+            return;
         }
         sendJson(exchange, 200, json);
+    }
+
+    private void handleGetAllBookings(HttpExchange exchange, long accountId) throws IOException {
+        StringJoiner result = new StringJoiner(",", "[", "]");
+        synchronized (lock) {
+            for (Booking booking : railwayService.getBookingsForAccount(accountId)) {
+                result.add(bookingToJson(booking));
+            }
+        }
+        sendJson(exchange, 200, result.toString());
+    }
+
+    private String bookingToJson(Booking booking) {
+        return JsonUtil.bookingToJson(booking, railwayService.getWaitlistPosition(booking),
+                railwayService.countWaitlistedBookings(booking.getTrain()));
     }
 
     private void handleContactSubmission(HttpExchange exchange) throws IOException, SQLException {
@@ -424,6 +481,19 @@ public class ApiHandler implements HttpHandler {
             buffer.write(chunk, 0, bytesRead);
         }
         return new String(buffer.toByteArray(), StandardCharsets.UTF_8);
+    }
+
+    private boolean hasJsonContentType(HttpExchange exchange) {
+        String contentType = exchange.getRequestHeaders().getFirst("Content-Type");
+        return contentType != null && "application/json".equalsIgnoreCase(contentType.split(";", 2)[0].trim());
+    }
+
+    private Map<String, Object> readBookingPayload(HttpExchange exchange, int maxBytes) throws IOException {
+        byte[] bytes = exchange.getRequestBody().readNBytes(maxBytes + 1);
+        if (bytes.length > maxBytes) {
+            throw new IllegalArgumentException("Booking request is too large.");
+        }
+        return JsonUtil.parseObject(new String(bytes, StandardCharsets.UTF_8));
     }
 
     private void addCorsHeaders(Headers headers) {

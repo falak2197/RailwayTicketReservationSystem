@@ -45,7 +45,7 @@ public class RailwayService implements AutoCloseable {
             System.out.println("\nMatching Trains:");
             for (Train train : matchingTrains) {
                 System.out.println(train.getTrainNumber() + " | " + train.getTrainName()
-                        + " | " + train.getSource() + " -> " + train.getDestination()
+                        + " | " + train.getSourceStation() + " -> " + train.getDestinationStation()
                         + " | Seats: " + train.getAvailableSeats() + "/" + train.getTotalSeats()
                         + " | Fare: " + train.getFarePerSeat());
             }
@@ -84,8 +84,8 @@ public class RailwayService implements AutoCloseable {
     public void displayTrainDetails(Train train) {
         System.out.println("Train Number   : " + train.getTrainNumber());
         System.out.println("Train Name     : " + train.getTrainName());
-        System.out.println("Source         : " + train.getSource());
-        System.out.println("Destination    : " + train.getDestination());
+        System.out.println("Source         : " + train.getSourceStation());
+        System.out.println("Destination    : " + train.getDestinationStation());
         System.out.println("Total Seats    : " + train.getTotalSeats());
         System.out.println("Available Seats: " + train.getAvailableSeats());
         System.out.println("Fare Per Seat  : " + train.getFarePerSeat());
@@ -206,7 +206,7 @@ public class RailwayService implements AutoCloseable {
             return;
         }
 
-        if (booking.getBookingStatus().equals("CANCELLED")) {
+        if (Booking.CANCELLED.equals(booking.getBookingStatus())) {
             System.out.println("This ticket is already cancelled.");
             return;
         }
@@ -224,7 +224,6 @@ public class RailwayService implements AutoCloseable {
             try {
                 cancelTicket(pnr.longValue());
                 System.out.println("\nTicket Cancelled Successfully!");
-                System.out.println("Available Seats Updated!");
             } catch (IllegalStateException e) {
                 System.out.println("Cancellation failed: " + e.getMessage());
             } catch (SQLException e) {
@@ -252,6 +251,10 @@ public class RailwayService implements AutoCloseable {
             System.out.println("Booking not found!");
         } else {
             System.out.println("\nPNR Status: " + booking.getBookingStatus());
+            Integer position = getWaitlistPosition(booking);
+            if (position != null) {
+                System.out.println("Waitlist position: " + position);
+            }
         }
     }
 
@@ -291,16 +294,44 @@ public class RailwayService implements AutoCloseable {
     }
 
     public Booking createBooking(int trainNumber, ArrayList<Passenger> passengers) throws SQLException {
+        return createBooking(trainNumber, passengers, false);
+    }
+
+    public Booking createBooking(int trainNumber, ArrayList<Passenger> passengers, boolean allowWaitlist)
+            throws SQLException {
+        return createBooking(trainNumber, passengers, allowWaitlist, null);
+    }
+
+    synchronized Booking createBooking(int trainNumber, ArrayList<Passenger> passengers, boolean allowWaitlist,
+                                       Long ownerAccountId) throws SQLException {
         Train train = trainManager.findTrainByNumber(trainNumber);
         if (train == null) {
             throw new IllegalArgumentException("Train not found.");
         }
-        if (train.getAvailableSeats() == 0) {
-            throw new IllegalArgumentException("Sorry, this train is full.");
+        if (passengers == null || passengers.isEmpty()) {
+            throw new IllegalArgumentException("At least one passenger is required.");
         }
         int previousSeats = train.getAvailableSeats();
-        Booking booking = bookingManager.createBooking(train, passengers);
+        if (passengers.size() > train.getTotalSeats()) {
+            throw new IllegalArgumentException("The passenger group exceeds this train's seat capacity.");
+        }
+
+        boolean hasQueue = countWaitlistedBookings(train) > 0;
+        boolean waitlisted = hasQueue || passengers.size() > previousSeats;
+        if (waitlisted && !allowWaitlist) {
+            if (hasQueue) {
+                throw new IllegalArgumentException("This train has a waitlist. Join the waitlist to request seats.");
+            }
+            if (previousSeats == 0) {
+                throw new IllegalArgumentException("Sorry, this train is full.");
+            }
+            throw new IllegalArgumentException("Not enough seats! Only " + previousSeats + " seat(s) available.");
+        }
+
+        Booking booking = waitlisted ? bookingManager.createWaitlistedBooking(train, passengers)
+                : bookingManager.createBooking(train, passengers);
         try {
+            booking.setOwnerAccountId(ownerAccountId);
             dataStore.saveBooking(booking, previousSeats);
         } catch (SQLException | RuntimeException e) {
             bookingManager.getBookings().remove(booking);
@@ -314,29 +345,119 @@ public class RailwayService implements AutoCloseable {
         return bookingManager.findBooking(pnr);
     }
 
-    public Booking cancelTicket(long pnr) throws SQLException {
+    synchronized Booking findBookingByPnr(long pnr, long accountId) {
+        Booking booking = findBookingByPnr(pnr);
+        return booking != null && isOwnedBy(booking, accountId) ? booking : null;
+    }
+
+    synchronized Booking claimBooking(long pnr, String phoneNumber, long accountId) throws SQLException {
+        Booking booking = findBookingByPnr(pnr);
+        if (booking == null || booking.isDemoBooking() || booking.getOwnerAccountId() != null
+                || !dataStore.claimUnownedBooking(pnr, phoneNumber, accountId)) {
+            return null;
+        }
+        booking.setOwnerAccountId(accountId);
+        return booking;
+    }
+
+    synchronized ArrayList<Booking> getBookingsForAccount(long accountId) {
+        ArrayList<Booking> ownedBookings = new ArrayList<>();
+        for (Booking booking : getAllBookings()) {
+            if (isOwnedBy(booking, accountId)) {
+                ownedBookings.add(booking);
+            }
+        }
+        return ownedBookings;
+    }
+
+    private boolean isOwnedBy(Booking booking, long accountId) {
+        return !booking.isDemoBooking() && Long.valueOf(accountId).equals(booking.getOwnerAccountId());
+    }
+
+    int countWaitlistedBookings(Train train) {
+        int count = 0;
+        for (Booking booking : bookingManager.getBookings()) {
+            if (isWaitingFor(booking, train)) {
+                count++;
+            }
+        }
+        return count;
+    }
+
+    Integer getWaitlistPosition(Booking booking) {
+        if (!Booking.WAITLISTED.equals(booking.getBookingStatus())) {
+            return null;
+        }
+        int position = 0;
+        for (Booking queued : bookingManager.getBookings()) {
+            if (isWaitingFor(queued, booking.getTrain())) {
+                position++;
+                if (queued == booking) {
+                    return position;
+                }
+            }
+        }
+        return null;
+    }
+
+    private boolean isWaitingFor(Booking booking, Train train) {
+        return Booking.WAITLISTED.equals(booking.getBookingStatus()) && booking.getTrain() == train;
+    }
+
+    public synchronized Booking cancelTicket(long pnr) throws SQLException {
         Booking booking = bookingManager.findBooking(pnr);
         if (booking == null) {
             throw new IllegalArgumentException("Booking not found!");
         }
-        if ("CANCELLED".equalsIgnoreCase(booking.getBookingStatus())) {
+        return cancelBooking(booking);
+    }
+
+    synchronized Booking cancelTicket(long pnr, long accountId) throws SQLException {
+        Booking booking = findBookingByPnr(pnr, accountId);
+        return booking == null ? null : cancelBooking(booking);
+    }
+
+    private Booking cancelBooking(Booking booking) throws SQLException {
+        if (Booking.CANCELLED.equalsIgnoreCase(booking.getBookingStatus())) {
             throw new IllegalStateException("This ticket is already cancelled.");
         }
         Train train = booking.getTrain();
         int previousSeats = train.getAvailableSeats();
         String previousStatus = booking.getBookingStatus();
-        if (!train.cancelSeats(booking.getPassengers().size())) {
+        if (Booking.CONFIRMED.equals(previousStatus) && !train.cancelSeats(booking.getPassengers().size())) {
             throw new IllegalStateException("Unable to restore seats for this booking.");
         }
-        booking.setBookingStatus("CANCELLED");
+        booking.setBookingStatus(Booking.CANCELLED);
+        ArrayList<Booking> promoted = new ArrayList<>();
         try {
-            dataStore.saveCancellation(booking, previousSeats);
+            promoteWaitlist(train, promoted);
+            dataStore.saveCancellation(booking, previousStatus, previousSeats, promoted);
         } catch (SQLException | RuntimeException e) {
             booking.setBookingStatus(previousStatus);
             train.setAvailableSeats(previousSeats);
+            for (Booking promotion : promoted) {
+                promotion.setBookingStatus(Booking.WAITLISTED);
+                promotion.setTotalFare(0);
+            }
             throw e;
         }
         return booking;
+    }
+
+    private void promoteWaitlist(Train train, ArrayList<Booking> promoted) {
+        for (Booking booking : bookingManager.getBookings()) {
+            if (!isWaitingFor(booking, train)) {
+                continue;
+            }
+            int seats = booking.getPassengers().size();
+            if (!train.bookSeats(seats)) {
+                // Keep the remaining seats for the first party until the whole group can travel.
+                break;
+            }
+            promoted.add(booking);
+            booking.setTotalFare(bookingManager.calculateTotalFare(train, seats));
+            booking.setBookingStatus(Booking.CONFIRMED);
+        }
     }
 
     long saveContactMessage(String name, String email, String subject, String message) throws SQLException {

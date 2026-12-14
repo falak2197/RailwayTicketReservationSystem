@@ -2,20 +2,20 @@
 // Purpose: Creates and stores bookings (in an ArrayList).
 // It checks seats, calculates the fare, generates the PNR and saves the booking.
 
+import java.security.SecureRandom;
 import java.util.ArrayList;
-import java.util.Random;
 
 public class BookingManager {
 
+    private static final SecureRandom PNR_RANDOM = new SecureRandom();
     private ArrayList<Booking> bookings = new ArrayList<>();
     private FareCalculator fareCalculator = new FareCalculator();
 
     // Makes a random 10-digit PNR that no other booking is using
     public long generatePNR() {
-        Random random = new Random();
         long pnr;
         do {
-            pnr = 1000000000L + (long) (random.nextDouble() * 9000000000L);
+            pnr = (1L + PNR_RANDOM.nextInt(9)) * 1_000_000_000L + PNR_RANDOM.nextInt(1_000_000_000);
         } while (findBooking(pnr) != null);
         return pnr;
     }
@@ -51,8 +51,15 @@ public class BookingManager {
                     + train.getAvailableSeats() + " seat(s) available.");
         }
 
-        long pnr = generatePNR();
-        Booking booking = new Booking(pnr, train, passengers, totalFare, "CONFIRMED");
+        return addBooking(train, passengers, totalFare, Booking.CONFIRMED);
+    }
+
+    Booking createWaitlistedBooking(Train train, ArrayList<Passenger> passengers) {
+        return addBooking(train, passengers, 0, Booking.WAITLISTED);
+    }
+
+    private Booking addBooking(Train train, ArrayList<Passenger> passengers, double totalFare, String status) {
+        Booking booking = new Booking(generatePNR(), train, new ArrayList<>(passengers), totalFare, status);
         bookings.add(booking);
         return booking;
     }

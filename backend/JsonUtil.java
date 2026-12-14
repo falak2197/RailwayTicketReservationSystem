@@ -1,13 +1,18 @@
+import java.time.LocalTime;
+import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.function.ToIntFunction;
 
 /**
  * JsonUtil.java
  * Zero-dependency JSON serializer and parser for the Core Java REST API.
  */
 public class JsonUtil {
+
+    private static final DateTimeFormatter TRAIN_TIME_FORMAT = DateTimeFormatter.ofPattern("HH:mm");
 
     public static String escape(String value) {
         if (value == null) {
@@ -36,26 +41,49 @@ public class JsonUtil {
     }
 
     public static String trainToJson(Train train) {
+        return trainToJson(train, 0);
+    }
+
+    public static String trainToJson(Train train, int waitlistedBookings) {
         int bookedSeats = train.getTotalSeats() - train.getAvailableSeats();
+        int bookableSeats = waitlistedBookings == 0 ? train.getAvailableSeats() : 0;
         return "{"
                 + "\"trainNumber\":" + train.getTrainNumber() + ","
                 + "\"trainName\":\"" + escape(train.getTrainName()) + "\","
                 + "\"source\":\"" + escape(train.getSource()) + "\","
                 + "\"destination\":\"" + escape(train.getDestination()) + "\","
+                + "\"sourceStation\":\"" + escape(train.getSourceStation()) + "\","
+                + "\"sourceStationCode\":\"" + escape(train.getSourceStationCode()) + "\","
+                + "\"destinationStation\":\"" + escape(train.getDestinationStation()) + "\","
+                + "\"destinationStationCode\":\"" + escape(train.getDestinationStationCode()) + "\","
+                + "\"departureTime\":" + trainTimeToJson(train.getDepartureTime()) + ","
+                + "\"arrivalTime\":" + trainTimeToJson(train.getArrivalTime()) + ","
+                + "\"durationMinutes\":" + train.getDurationMinutes() + ","
                 + "\"totalSeats\":" + train.getTotalSeats() + ","
                 + "\"availableSeats\":" + train.getAvailableSeats() + ","
+                + "\"bookableSeats\":" + bookableSeats + ","
+                + "\"waitlistedBookings\":" + waitlistedBookings + ","
                 + "\"bookedSeats\":" + bookedSeats + ","
                 + "\"farePerSeat\":" + train.getFarePerSeat()
                 + "}";
     }
 
+    private static String trainTimeToJson(LocalTime time) {
+        return time == null ? "null" : "\"" + time.format(TRAIN_TIME_FORMAT) + "\"";
+    }
+
     public static String trainsToJson(List<Train> trains) {
+        return trainsToJson(trains, (train) -> 0);
+    }
+
+    public static String trainsToJson(List<Train> trains, ToIntFunction<Train> waitlistCount) {
         StringBuilder sb = new StringBuilder("[");
         for (int i = 0; i < trains.size(); i++) {
             if (i > 0) {
                 sb.append(",");
             }
-            sb.append(trainToJson(trains.get(i)));
+            Train train = trains.get(i);
+            sb.append(trainToJson(train, waitlistCount.applyAsInt(train)));
         }
         sb.append("]");
         return sb.toString();
@@ -84,23 +112,41 @@ public class JsonUtil {
     }
 
     public static String bookingToJson(Booking booking) {
+        return bookingToJson(booking, null, 0);
+    }
+
+    public static String bookingToJson(Booking booking, Integer waitlistPosition, int waitlistedBookings) {
         return "{"
                 + "\"pnrNumber\":" + booking.getPnrNumber() + ","
-                + "\"train\":" + trainToJson(booking.getTrain()) + ","
+                + "\"train\":" + trainToJson(booking.getTrain(), waitlistedBookings) + ","
                 + "\"passengers\":" + passengersToJson(booking.getPassengers()) + ","
                 + "\"passengerCount\":" + booking.getPassengers().size() + ","
                 + "\"totalFare\":" + booking.getTotalFare() + ","
-                + "\"bookingStatus\":\"" + escape(booking.getBookingStatus()) + "\""
+                + "\"bookingStatus\":\"" + escape(booking.getBookingStatus()) + "\","
+                + "\"waitlistPosition\":" + waitlistPosition + ","
+                + "\"demoBooking\":" + booking.isDemoBooking()
                 + "}";
     }
 
     public static String bookingsToJson(List<Booking> bookings) {
+        Map<Integer, Integer> waitlistCounts = new LinkedHashMap<>();
+        for (Booking booking : bookings) {
+            if (Booking.WAITLISTED.equals(booking.getBookingStatus())) {
+                waitlistCounts.merge(booking.getTrain().getTrainNumber(), 1, Integer::sum);
+            }
+        }
+
+        Map<Integer, Integer> seenWaitlistEntries = new LinkedHashMap<>();
         StringBuilder sb = new StringBuilder("[");
         for (int i = 0; i < bookings.size(); i++) {
             if (i > 0) {
                 sb.append(",");
             }
-            sb.append(bookingToJson(bookings.get(i)));
+            Booking booking = bookings.get(i);
+            int trainNumber = booking.getTrain().getTrainNumber();
+            Integer position = Booking.WAITLISTED.equals(booking.getBookingStatus())
+                    ? seenWaitlistEntries.merge(trainNumber, 1, Integer::sum) : null;
+            sb.append(bookingToJson(booking, position, waitlistCounts.getOrDefault(trainNumber, 0)));
         }
         sb.append("]");
         return sb.toString();

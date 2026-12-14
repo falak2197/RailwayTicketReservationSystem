@@ -5,16 +5,28 @@
     const state = {
         trains: [],
         displayedTrains: [],
-        trainsFilterActive: false,
+        trainListQuery: null,
+        trainListRequest: 0,
+        trainListLoading: false,
+        trainListError: "",
         trainsViewMode: "cards",
         selectedTrainForDetails: null,
         selectedJourneyDate: "",
         passengers: [createEmptyPassenger()],
         pendingCancelPnr: null,
-        currentCancelBooking: null
+        currentCancelBooking: null,
+        account: null,
+        accountRevision: 0,
+        sessionReady: false,
+        afterSignIn: null,
+        accountMode: "login"
     };
 
     const API_BASE = "/api";
+    const accountSections = new Set(["book", "cancel", "pnr", "bookings"]);
+    const seatCountFormat = new Intl.NumberFormat("en-IN");
+    const seatPercentFormat = new Intl.NumberFormat("en-IN", { style: "percent", maximumFractionDigits: 1 });
+    let initialAccountSession;
 
     // =======================================================
     // Initialization
@@ -22,6 +34,7 @@
     document.addEventListener("DOMContentLoaded", () => {
         initializeDates();
         bindNavigation();
+        bindAccountEvents();
         bindHomeEvents();
         bindTrainsEvents();
         bindTrainDetailsEvents();
@@ -33,7 +46,8 @@
 
         renderPassengerRows();
         loadInitialData();
-        handleInitialHash();
+        initialAccountSession = loadAccountSession();
+        initialAccountSession.then(handleInitialHash);
     });
 
     function createEmptyPassenger() {
@@ -55,19 +69,22 @@
     }
 
     async function loadInitialData() {
-        await Promise.all([refreshTrains(), refreshHomeMetrics()]);
+        await loadHomeCatalog();
         populateTrainSelect();
-        populateStationDatalists();
-        renderDynamicRouteChips();
     }
 
     // =======================================================
     // HTTP API Helper
     // =======================================================
     async function apiRequest(path, options = {}) {
+        const bookingRequest = /^\/bookings(?:\/|$)/.test(path);
+        const revision = state.accountRevision;
+        const { headers, ...requestOptions } = options;
+        const requestHeaders = { "Content-Type": "application/json", ...headers };
+        if (bookingRequest && state.account) requestHeaders["X-RailReserve-Account"] = String(state.account.id);
         const response = await fetch(`${API_BASE}${path}`, {
-            headers: { "Content-Type": "application/json", ...(options.headers || {}) },
-            ...options
+            ...requestOptions,
+            headers: requestHeaders
         });
 
         let data = null;
@@ -80,6 +97,15 @@
             }
         }
 
+        if (bookingRequest && revision !== state.accountRevision) throw new DOMException("Account changed", "AbortError");
+        if (bookingRequest && response.status === 401 && state.account) {
+            const section = document.querySelector(".page-section.active")?.id.slice("section-".length);
+            setAccount(null);
+            if (accountSections.has(section)) {
+                requireAccount(() => navigateTo(section), "Your sign-in ended. Sign in again to continue.");
+            }
+            throw new DOMException("Account changed", "AbortError");
+        }
         if (!response.ok) {
             const message = (data && data.error) ? data.error : `Request failed (HTTP ${response.status})`;
             throw new Error(message);
@@ -95,7 +121,7 @@
         pill.classList.remove("online", "offline");
         pill.classList.add(online ? "online" : "offline");
         pill.innerHTML = `<span class="status-dot"></span> ${
-            online ? "Connected to Java Backend" : "Java Backend Unreachable"
+            online ? "Booking system online" : "Booking system unavailable"
         }`;
     }
 
@@ -109,16 +135,12 @@
         document.querySelectorAll("[data-nav]").forEach((el) => {
             el.addEventListener("click", (e) => {
                 e.preventDefault();
-                const section = el.getAttribute("data-nav");
-                navigateTo(section);
-                if (navMenu) navMenu.classList.remove("open");
-                if (navToggle) navToggle.setAttribute("aria-expanded", "false");
-            });
-        });
-
-        document.querySelectorAll("[data-nav-card]").forEach((card) => {
-            card.addEventListener("click", () => {
-                navigateTo(card.getAttribute("data-nav-card"));
+                if (el.hasAttribute("data-show-all-trains")) {
+                    resetTrainFilters();
+                    navigateTo("trains", true, null);
+                } else {
+                    navigateTo(el.dataset.nav);
+                }
             });
         });
 
@@ -126,6 +148,21 @@
             navToggle.addEventListener("click", () => {
                 const isOpen = navMenu.classList.toggle("open");
                 navToggle.setAttribute("aria-expanded", String(isOpen));
+                if (!isOpen) navMenu.querySelector("details")?.removeAttribute("open");
+            });
+
+            navMenu.addEventListener("keydown", (event) => {
+                if (event.key !== "Escape") return;
+
+                const more = navMenu.querySelector("details[open]");
+                if (more) {
+                    more.open = false;
+                    more.querySelector("summary")?.focus();
+                } else if (navMenu.classList.contains("open")) {
+                    navMenu.classList.remove("open");
+                    navToggle.setAttribute("aria-expanded", "false");
+                    navToggle.focus();
+                }
             });
         }
 
@@ -133,38 +170,53 @@
     }
 
     function handleInitialHash() {
-        const hash = window.location.hash.replace("#", "").trim();
-        const validSections = ["home", "trains", "train-details", "book", "cancel", "pnr", "bookings", "contact"];
+        const hash = window.location.hash.slice(1).trim() || "home";
+        const validSections = ["home", "trains", "train-details", "book", "cancel", "pnr", "bookings", "account", "contact"];
         if (validSections.includes(hash)) {
             navigateTo(hash, false);
         }
     }
 
-    function navigateTo(section, updateHash = true) {
+    function navigateTo(section, updateHash = true, trainQuery = state.trainListQuery) {
+        if (accountSections.has(section) && !requireAccount(() => navigateTo(section))) return;
+        if (section !== "account") state.afterSignIn = null;
         const targetEl = document.getElementById(`section-${section}`);
         if (!targetEl) return;
+        const wasActive = targetEl.classList.contains("active");
 
         document.querySelectorAll(".page-section").forEach((sec) => sec.classList.remove("active"));
         targetEl.classList.add("active");
 
-        document.querySelectorAll(".nav-link").forEach((link) => {
-            const target = link.getAttribute("data-nav");
+        const navMenu = document.getElementById("navMenu");
+        navMenu?.classList.remove("open");
+        document.getElementById("navToggle")?.setAttribute("aria-expanded", "false");
+        document.querySelectorAll(".navbar .nav-link[data-nav]").forEach((link) => {
+            const target = link.dataset.nav;
             const isMatch = target === section || (section === "train-details" && target === "trains");
             link.classList.toggle("active", isMatch);
+            if (isMatch) link.setAttribute("aria-current", "page");
+            else link.removeAttribute("aria-current");
         });
-
-        if (updateHash) {
-            window.location.hash = section;
+        const more = navMenu?.querySelector("details");
+        if (more) {
+            more.open = false;
+            more.classList.toggle("active", Boolean(more.querySelector('[aria-current="page"]')));
         }
-        window.scrollTo({ top: 0, behavior: "smooth" });
+
+        if (updateHash && window.location.hash !== `#${section}`) {
+            window.history.pushState(null, "", `#${section}`);
+        }
+        if (updateHash && !wasActive) {
+            const heading = targetEl.querySelector("h1");
+            heading?.setAttribute("tabindex", "-1");
+            heading?.focus({ preventScroll: true });
+        }
+        const reduceMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+        window.scrollTo({ top: 0, behavior: reduceMotion ? "instant" : "smooth" });
 
         // Fetch fresh data when entering key sections
         if (section === "trains") {
-            if (!state.trainsFilterActive || state.displayedTrains.length === 0) {
-                loadAllTrains();
-            } else {
-                refreshTrains().then(() => renderTrains());
-            }
+            loadTrainResults(trainQuery);
         } else if (section === "book") {
             refreshTrains().then(() => {
                 populateTrainSelect();
@@ -172,8 +224,166 @@
             });
         } else if (section === "bookings") {
             loadAllBookings();
-        } else if (section === "home") {
-            refreshHomeMetrics();
+        } else if (section === "home" && !wasActive) {
+            loadHomeCatalog();
+        }
+    }
+
+    // =======================================================
+    // Accounts
+    // =======================================================
+    async function loadAccountSession() {
+        try {
+            const { account } = await apiRequest("/auth/session");
+            setAccount(account);
+        } catch {
+            setAccount(null);
+        } finally {
+            state.sessionReady = true;
+        }
+    }
+
+    function requireAccount(resume, message = "Sign in to book or manage your tickets.") {
+        if (!state.sessionReady) {
+            initialAccountSession.then(resume);
+            return false;
+        }
+        if (state.account) return true;
+        state.afterSignIn = resume;
+        setAccountMode("login");
+        setAccountMessage("accountNotice", message);
+        navigateTo("account");
+        return false;
+    }
+
+    function bindAccountEvents() {
+        document.getElementById("accountLoginMode").addEventListener("click", () => setAccountMode("login"));
+        document.getElementById("accountRegisterMode").addEventListener("click", () => setAccountMode("register"));
+        document.getElementById("accountAuthForm").addEventListener("submit", submitAccountForm);
+        document.getElementById("accountSignOut").addEventListener("click", signOut);
+    }
+
+    function setAccountMessage(id, message) {
+        const field = document.getElementById(id);
+        field.textContent = message;
+        field.classList.toggle("hidden", !message);
+    }
+
+    function setAccountMode(mode) {
+        if (document.getElementById("accountAuthSubmit").disabled) return;
+        state.accountMode = mode;
+        setAccountMessage("accountError", "");
+        renderAccount();
+    }
+
+    function renderAccount() {
+        const signedIn = Boolean(state.account);
+        const registering = state.accountMode === "register";
+        const label = registering ? "Create account" : "Sign in";
+        document.getElementById("accountNavLink").textContent = signedIn ? "Account" : "Sign in";
+        document.getElementById("accountHeading").textContent = signedIn ? "Your account" : label;
+        document.getElementById("accountIntro").hidden = signedIn;
+        document.getElementById("accountAuthPanel").classList.toggle("hidden", signedIn);
+        document.getElementById("accountProfilePanel").classList.toggle("hidden", !signedIn);
+        document.getElementById("accountProfileEmail").textContent = state.account?.email ?? "";
+        const password = document.getElementById("accountPassword");
+        password.autocomplete = registering ? "new-password" : "current-password";
+        password.minLength = registering ? 8 : 1;
+        document.getElementById("accountPasswordHint").hidden = !registering;
+        document.getElementById("accountAuthSubmit").textContent = label;
+
+        for (const [id, current] of [["accountLoginMode", !registering], ["accountRegisterMode", registering]]) {
+            const button = document.getElementById(id);
+            button.classList.toggle("active", current);
+            button.setAttribute("aria-pressed", String(current));
+        }
+    }
+
+    function setAccount(account) {
+        if (state.account?.id !== account?.id) {
+            state.accountRevision += 1;
+            clearPrivateViews();
+        }
+        state.account = account;
+        if (account) setAccountMessage("accountNotice", "");
+        renderAccount();
+    }
+
+    function clearPrivateViews() {
+        closeCancelModal();
+        state.currentCancelBooking = null;
+        state.passengers = [createEmptyPassenger()];
+        renderPassengerRows();
+        for (const id of ["bookingConfirmationPanel", "cancelResultContainer", "pnrResultContainer", "myBookingsContainer", "toastContainer"]) {
+            document.getElementById(id).replaceChildren();
+        }
+        for (const id of ["pnrInput", "cancelPnrInput", "homeQuickPnrInput", "bookTrainSelect"]) {
+            document.getElementById(id).value = "";
+        }
+        for (const id of ["statTotalBookings", "statConfirmedBookings", "statWaitlistedBookings", "statCancelledBookings"]) {
+            document.getElementById(id).textContent = "0";
+        }
+        document.getElementById("confirmBookingBtn").disabled = false;
+        const confirmCancel = document.getElementById("confirmCancelModalBtn");
+        confirmCancel.disabled = false;
+        confirmCancel.textContent = "Confirm cancellation";
+        document.getElementById("cancelModalMessage").textContent = "Confirm this cancellation.";
+        document.getElementById("bookingConfirmationPanel").classList.add("hidden");
+        document.getElementById("bookingWorkspace").classList.remove("hidden");
+        document.getElementById("bookingFormError").classList.add("hidden");
+        document.getElementById("claimBookingForm").reset();
+        document.getElementById("claimBookingPanel").open = false;
+        document.getElementById("claimBookingBtn").disabled = false;
+        setAccountMessage("claimBookingError", "");
+        updateSelectedTrainBanner();
+        updateFarePreview();
+    }
+
+    async function submitAccountForm(event) {
+        event.preventDefault();
+        const button = document.getElementById("accountAuthSubmit");
+        if (!state.sessionReady || state.account || button.disabled) return;
+        const form = event.currentTarget;
+        const password = document.getElementById("accountPassword");
+        setAccountMessage("accountError", "");
+        button.disabled = true;
+        button.textContent = state.accountMode === "register" ? "Creating account…" : "Signing in…";
+        try {
+            const { account } = await apiRequest(`/auth/${state.accountMode}`, {
+                method: "POST",
+                body: JSON.stringify({ email: document.getElementById("accountEmail").value.trim(), password: password.value })
+            });
+            const resume = state.afterSignIn;
+            state.afterSignIn = null;
+            form.reset();
+            setAccount(account);
+            if (resume) resume();
+            else navigateTo("bookings");
+        } catch (err) {
+            password.value = "";
+            setAccountMessage("accountError", err.message);
+            password.focus();
+        } finally {
+            button.disabled = false;
+            renderAccount();
+        }
+    }
+
+    async function signOut() {
+        const button = document.getElementById("accountSignOut");
+        button.disabled = true;
+        setAccountMessage("accountError", "");
+        try {
+            await apiRequest("/auth/logout", { method: "POST" });
+            setAccount(null);
+            setAccountMode("login");
+            navigateTo("account");
+            setAccountMessage("accountNotice", "Signed out.");
+            document.getElementById("accountEmail").focus();
+        } catch (err) {
+            setAccountMessage("accountError", err.message);
+        } finally {
+            button.disabled = false;
         }
     }
 
@@ -196,48 +406,36 @@
         }
 
         if (heroForm) {
-            heroForm.addEventListener("submit", async (e) => {
+            heroForm.addEventListener("submit", (e) => {
                 e.preventDefault();
                 const source = heroSource.value.trim();
                 const destination = heroDestination.value.trim();
                 const journeyDate = document.getElementById("heroDate").value;
 
-                if (journeyDate) {
-                    state.selectedJourneyDate = journeyDate;
-                    const bookDate = document.getElementById("bookJourneyDate");
-                    if (bookDate) bookDate.value = journeyDate;
-                }
-
-                document.getElementById("trainsSourceInput").value = source;
-                document.getElementById("trainsDestInput").value = destination;
-                navigateTo("trains");
-                await searchTrainsByRoute(source, destination);
+                showRouteFromHome(source, destination, journeyDate);
             });
         }
 
         if (quickPnrForm) {
-            quickPnrForm.addEventListener("submit", async (e) => {
+            quickPnrForm.addEventListener("submit", (e) => {
                 e.preventDefault();
                 const pnr = document.getElementById("homeQuickPnrInput").value.trim();
-                document.getElementById("pnrInput").value = pnr;
-                navigateTo("pnr");
-                await lookupPnrStatus(pnr);
+                openPnrFromHome(pnr);
             });
         }
+    }
+
+    function openPnrFromHome(pnr) {
+        if (!requireAccount(() => openPnrFromHome(pnr), "Sign in to look up your ticket.")) return;
+        document.getElementById("pnrInput").value = pnr;
+        navigateTo("pnr");
+        lookupPnrStatus(pnr);
     }
 
     async function refreshTrains() {
         try {
             const trains = await apiRequest("/trains");
             state.trains = Array.isArray(trains) ? trains : [];
-            if (!state.trainsFilterActive || state.displayedTrains.length === 0) {
-                state.displayedTrains = [...state.trains];
-            } else {
-                state.displayedTrains = state.displayedTrains.map((oldTrain) => {
-                    const updated = state.trains.find((t) => t.trainNumber === oldTrain.trainNumber);
-                    return updated || oldTrain;
-                });
-            }
             return state.trains;
         } catch (err) {
             setBackendOnline(false);
@@ -246,36 +444,34 @@
         }
     }
 
-    async function refreshHomeMetrics() {
-        try {
-            const [trains, bookings] = await Promise.all([
-                apiRequest("/trains"),
-                apiRequest("/bookings")
-            ]);
-            state.trains = trains;
-            const totalSeatsAvailable = trains.reduce((sum, t) => sum + t.availableSeats, 0);
-
-            document.getElementById("heroTrainCount").textContent = String(trains.length);
-            document.getElementById("heroSeatCount").textContent = String(totalSeatsAvailable);
-            document.getElementById("heroBookingCount").textContent = String(bookings.length);
-        } catch (_) {
-            setBackendOnline(false);
-        }
+    async function loadHomeCatalog() {
+        await refreshTrains();
+        populateStationDatalists();
+        renderDynamicRouteChips();
+        renderPopularTrainCards();
     }
 
     function populateStationDatalists() {
-        const sources = [...new Set(state.trains.map((t) => t.source))];
-        const destinations = [...new Set(state.trains.map((t) => t.destination))];
-
-        const sourceList = document.getElementById("sourceOptions");
-        const destList = document.getElementById("destinationOptions");
-
-        if (sourceList) {
-            sourceList.innerHTML = sources.map((s) => `<option value="${escapeHtml(s)}"></option>`).join("");
+        for (const endpoint of ["source", "destination"]) {
+            const labels = new Set(state.trains.flatMap((train) => [train[endpoint], stationLabel(train, endpoint)]));
+            document.getElementById(`${endpoint}Options`).innerHTML = [...labels].sort()
+                .map((label) => `<option value="${escapeHtml(label)}"></option>`).join("");
         }
-        if (destList) {
-            destList.innerHTML = destinations.map((d) => `<option value="${escapeHtml(d)}"></option>`).join("");
-        }
+    }
+
+    function stationLabel(train, endpoint) {
+        const name = train[`${endpoint}Station`] || train[endpoint];
+        const code = train[`${endpoint}StationCode`];
+        return code ? `${name} (${code})` : name;
+    }
+
+    function trainRouteLabel(train) {
+        return `${stationLabel(train, "source")} → ${stationLabel(train, "destination")}`;
+    }
+
+    function searchTerminalLabel(train, endpoint, query) {
+        const city = train[endpoint];
+        return city.toLowerCase() === query.toLowerCase() ? city : stationLabel(train, endpoint);
     }
 
     function renderDynamicRouteChips() {
@@ -283,132 +479,236 @@
         if (!container) return;
 
         if (!state.trains.length) {
-            container.innerHTML = `<span class="chip-loading">No routes loaded</span>`;
+            container.innerHTML = `<p class="catalog-message">No routes available</p>`;
             return;
         }
 
-        container.innerHTML = state.trains
-            .map((t) => `
-                <button type="button" class="route-chip" data-source="${escapeHtml(t.source)}" data-dest="${escapeHtml(t.destination)}">
-                    ${escapeHtml(t.source)} &rarr; ${escapeHtml(t.destination)}
+        const routes = new Map();
+        for (const train of state.trains) {
+            const source = train.source.trim();
+            const destination = train.destination.trim();
+            const key = JSON.stringify([source.toLowerCase(), destination.toLowerCase()]);
+            const route = routes.get(key) ?? { source, destination, count: 0, duration: Infinity };
+            route.count += 1;
+            route.duration = Math.min(route.duration, train.durationMinutes ?? Infinity);
+            routes.set(key, route);
+        }
+
+        const shortcuts = [...routes.values()].sort((a, b) => b.count - a.count
+            || a.source.localeCompare(b.source) || a.destination.localeCompare(b.destination)).slice(0, 4);
+        container.innerHTML = shortcuts.map(({ source, destination, count, duration }) => {
+            const durationLabel = formatJourneyDuration(duration);
+            const trainCount = `${count} ${count === 1 ? "train" : "trains"}`;
+            const detail = durationLabel ? `From ${durationLabel} · ${trainCount}` : trainCount;
+            return `
+                <button type="button" class="home-catalog-card route-chip" data-source="${escapeHtml(source)}" data-dest="${escapeHtml(destination)}">
+                    ${renderHomeCatalogCardContent(`${source} → ${destination}`, detail)}
                 </button>
-            `)
-            .join("");
+            `;
+        }).join("");
 
         container.querySelectorAll(".route-chip").forEach((chip) => {
-            chip.addEventListener("click", async () => {
+            chip.addEventListener("click", () => {
                 const source = chip.getAttribute("data-source");
                 const dest = chip.getAttribute("data-dest");
                 document.getElementById("heroSource").value = source;
                 document.getElementById("heroDestination").value = dest;
-                document.getElementById("trainsSourceInput").value = source;
-                document.getElementById("trainsDestInput").value = dest;
-                navigateTo("trains");
-                await searchTrainsByRoute(source, dest);
+                showRouteFromHome(source, dest, document.getElementById("heroDate").value);
             });
         });
+    }
+
+    function renderPopularTrainCards() {
+        const container = document.getElementById("popularTrainCards");
+        if (!container) return;
+
+        if (!state.trains.length) {
+            container.innerHTML = `<p class="catalog-message">No trains available</p>`;
+            return;
+        }
+
+        const featuredNumbers = [12001, 12002, 12003, 12005];
+        const featured = featuredNumbers.map((number) => state.trains.find((train) => train.trainNumber === number)).filter(Boolean);
+        const others = state.trains.filter((train) => !featuredNumbers.includes(train.trainNumber));
+        const popular = [...featured, ...others].slice(0, 4);
+
+        container.innerHTML = popular.map((train) => `
+            <button type="button" class="home-catalog-card popular-train-card" data-train-number="${escapeHtml(train.trainNumber)}">
+                ${renderHomeCatalogCardContent(train.trainName, `${train.source} → ${train.destination}`)}
+            </button>
+        `).join("");
+
+        container.querySelectorAll("[data-train-number]").forEach((card) => {
+            card.addEventListener("click", () => openTrainDetails(Number(card.dataset.trainNumber)));
+        });
+    }
+
+    function renderHomeCatalogCardContent(title, detail) {
+        return `
+            <span class="home-catalog-icon" aria-hidden="true"></span>
+            <span class="home-catalog-copy"><strong>${escapeHtml(title)}</strong><span>${escapeHtml(detail)}</span></span>
+            <span class="home-catalog-arrow" aria-hidden="true">›</span>
+        `;
+    }
+
+    function showRouteFromHome(source, destination, journeyDate) {
+        state.selectedJourneyDate = journeyDate;
+        document.getElementById("bookJourneyDate").value = journeyDate;
+        document.getElementById("trainsSourceInput").value = source;
+        document.getElementById("trainsDestInput").value = destination;
+        navigateTo("trains", true, { source, destination, journeyDate });
     }
 
     // =======================================================
     // B. Trains & Search Trains
     // =======================================================
     function bindTrainsEvents() {
-        document.getElementById("showAllTrainsBtn").addEventListener("click", loadAllTrains);
+        document.getElementById("showAllTrainsBtn").addEventListener("click", () => {
+            resetTrainFilters();
+            loadTrainResults(null);
+        });
 
-        document.getElementById("trainsRouteSearchForm").addEventListener("submit", async (e) => {
+        document.getElementById("trainsRouteSearchForm").addEventListener("submit", (e) => {
             e.preventDefault();
             const source = document.getElementById("trainsSourceInput").value.trim();
-            const dest = document.getElementById("trainsDestInput").value.trim();
-            await searchTrainsByRoute(source, dest);
+            const destination = document.getElementById("trainsDestInput").value.trim();
+            loadTrainResults({ source, destination, journeyDate: state.trainListQuery?.journeyDate });
         });
 
-        document.getElementById("trainNumberSearchForm").addEventListener("submit", async (e) => {
+        document.getElementById("trainNumberSearchForm").addEventListener("submit", (e) => {
             e.preventDefault();
-            const num = document.getElementById("trainNumberInput").value.trim();
-            await findTrainByNumberInList(num);
+            const trainNumber = document.getElementById("trainNumberInput").value.trim();
+            loadTrainResults({ trainNumber });
         });
 
-        document.getElementById("viewCardsBtn").addEventListener("click", () => {
-            state.trainsViewMode = "cards";
-            document.getElementById("viewCardsBtn").classList.add("active");
-            document.getElementById("viewTableBtn").classList.remove("active");
+        document.getElementById("maxTrainFareInput").addEventListener("input", renderTrains);
+        document.getElementById("departureFilter").addEventListener("change", renderTrains);
+        document.getElementById("trainSort").addEventListener("change", renderTrains);
+        document.getElementById("resetTrainFiltersBtn").addEventListener("click", () => {
+            resetTrainFilters();
             renderTrains();
         });
 
-        document.getElementById("viewTableBtn").addEventListener("click", () => {
-            state.trainsViewMode = "table";
-            document.getElementById("viewTableBtn").classList.add("active");
-            document.getElementById("viewCardsBtn").classList.remove("active");
-            renderTrains();
+        const viewButtons = { cards: document.getElementById("viewCardsBtn"), table: document.getElementById("viewTableBtn") };
+        Object.entries(viewButtons).forEach(([mode, button]) => {
+            button.addEventListener("click", () => {
+                state.trainsViewMode = mode;
+                Object.values(viewButtons).forEach((viewButton) => {
+                    const active = viewButton === button;
+                    viewButton.classList.toggle("active", active);
+                    viewButton.setAttribute("aria-pressed", String(active));
+                });
+                renderTrains();
+            });
         });
     }
 
-    async function loadAllTrains() {
-        try {
-            state.trainsFilterActive = false;
-            const trains = await apiRequest("/trains");
-            state.trains = trains;
-            state.displayedTrains = trains;
-            document.getElementById("trainsSubtitle").textContent =
-                "Showing all trains available in the Railway Reservation system.";
-            renderTrains();
-        } catch (err) {
-            showToast(err.message, "error");
-        }
+    function resetTrainFilters() {
+        document.getElementById("maxTrainFareInput").value = "";
+        document.getElementById("departureFilter").value = "";
     }
 
-    async function searchTrainsByRoute(source, destination) {
-        try {
-            state.trainsFilterActive = true;
-            const params = new URLSearchParams({ source, destination });
-            const trains = await apiRequest(`/trains/search?${params.toString()}`);
-            state.displayedTrains = trains;
-            document.getElementById("trainsSubtitle").textContent =
-                `Search results for route: ${source} → ${destination}${
-                    state.selectedJourneyDate ? ` (${state.selectedJourneyDate})` : ""
-                }`;
-            renderTrains();
-        } catch (err) {
-            state.displayedTrains = [];
-            renderTrains(err.message);
+    async function loadTrainResults(query) {
+        const request = ++state.trainListRequest;
+        if (query !== state.trainListQuery) resetTrainFilters();
+        state.trainListQuery = query;
+        state.trainListLoading = true;
+        state.trainListError = "";
+        state.displayedTrains = [];
+
+        const heading = document.getElementById("trainsHeading");
+        const subtitle = document.getElementById("trainsSubtitle");
+        let path = "/trains";
+        heading.textContent = "Available trains";
+        subtitle.hidden = !query?.journeyDate;
+        if (query?.journeyDate) {
+            subtitle.textContent = new Intl.DateTimeFormat("en-IN", { dateStyle: "full", timeZone: "UTC" })
+                .format(new Date(query.journeyDate));
         }
+        if (query?.trainNumber) {
+            heading.textContent = `Train #${query.trainNumber}`;
+            path = `/trains/${encodeURIComponent(query.trainNumber)}`;
+        } else if (query) {
+            const { source, destination } = query;
+            heading.textContent = `${source} → ${destination}`;
+            path = `/trains/search?${new URLSearchParams({ source, destination })}`;
+        }
+        renderTrains();
+
+        try {
+            const result = await apiRequest(path);
+            if (request !== state.trainListRequest) return;
+            state.displayedTrains = query?.trainNumber ? [result] : result;
+            if (!query) state.trains = result;
+            if (query && !query.trainNumber && result.length) {
+                const source = searchTerminalLabel(result[0], "source", query.source);
+                const destination = searchTerminalLabel(result[0], "destination", query.destination);
+                heading.textContent = `${source} → ${destination}`;
+            }
+        } catch (err) {
+            if (request !== state.trainListRequest) return;
+            state.trainListError = err.message;
+        }
+        state.trainListLoading = false;
+        renderTrains();
     }
 
-    async function findTrainByNumberInList(trainNumber) {
-        try {
-            state.trainsFilterActive = true;
-            const train = await apiRequest(`/trains/${encodeURIComponent(trainNumber)}`);
-            state.displayedTrains = [train];
-            document.getElementById("trainsSubtitle").textContent = `Showing train #${train.trainNumber}`;
-            renderTrains();
-        } catch (err) {
-            state.displayedTrains = [];
-            renderTrains(err.message);
-        }
-    }
-
-    function renderTrains(emptyMessage) {
+    function renderTrains() {
         const container = document.getElementById("trainsContainer");
         const countEl = document.getElementById("trainsResultCount");
-        const list = state.displayedTrains;
+        if (state.trainListLoading) {
+            countEl.textContent = "Loading trains…";
+            container.replaceChildren();
+            renderSeatAvailability([], "Loading…");
+            return;
+        }
 
-        countEl.textContent = `${list.length} train${list.length === 1 ? "" : "s"} found`;
+        const maxFare = document.getElementById("maxTrainFareInput").valueAsNumber;
+        const departureWindow = document.getElementById("departureFilter").value;
+        const sortBy = document.getElementById("trainSort").value;
+        const byDeparture = (a, b) => (a.departureTime ?? "99:99").localeCompare(b.departureTime ?? "99:99");
+        const list = state.displayedTrains.filter((train) => {
+            const hour = Number(train.departureTime?.slice(0, 2));
+            const startHour = Number(departureWindow);
+            return (Number.isNaN(maxFare) || train.farePerSeat <= maxFare)
+                && (!departureWindow || (hour >= startHour && hour < startHour + 6));
+        });
+        list.sort((a, b) => {
+            if (sortBy === "fare") return a.farePerSeat - b.farePerSeat || byDeparture(a, b);
+            if (sortBy === "duration") {
+                return (a.durationMinutes ?? 1440) - (b.durationMinutes ?? 1440) || byDeparture(a, b);
+            }
+            return byDeparture(a, b);
+        });
+
+        countEl.textContent = state.trainListError ? "Search unavailable" :
+            `${list.length} train${list.length === 1 ? "" : "s"} found`;
+        renderSeatAvailability(list, state.trainListError ? "Unavailable" : "No seats to show");
 
         if (!list.length) {
-            container.className = "";
+            const filtered = state.displayedTrains.length > 0;
+            const title = state.trainListError ? "Train results unavailable" : "No matching trains";
+            const message = state.trainListError || (filtered ? "Try a different fare or departure time." :
+                "Try a different route or view the full timetable.");
             container.innerHTML = `
                 <div class="card empty-state">
-                    <h3>No Matching Trains Found</h3>
-                    <p>${escapeHtml(emptyMessage || "No trains matched your search criteria. Try viewing all available trains.")}</p>
-                    <button type="button" class="btn btn-primary" id="emptyResetTrainsBtn">Display All Trains</button>
+                    <h3>${title}</h3>
+                    <p>${escapeHtml(message)}</p>
+                    <button type="button" class="btn btn-primary" id="emptyResetTrainsBtn">${filtered ? "Reset filters" : "Show all trains"}</button>
                 </div>
             `;
-            document.getElementById("emptyResetTrainsBtn").addEventListener("click", loadAllTrains);
+            document.getElementById("emptyResetTrainsBtn").addEventListener("click", () => {
+                if (filtered) {
+                    resetTrainFilters();
+                    renderTrains();
+                } else {
+                    loadTrainResults(null);
+                }
+            });
             return;
         }
 
         if (state.trainsViewMode === "table") {
-            container.className = "";
             container.innerHTML = `
                 <div class="table-wrapper">
                     <table class="data-table">
@@ -416,8 +716,8 @@
                             <tr>
                                 <th>Train No.</th>
                                 <th>Train Name</th>
-                                <th>Source</th>
-                                <th>Destination</th>
+                                <th>Departure</th>
+                                <th>Arrival</th>
                                 <th>Seats (Avail / Total)</th>
                                 <th>Fare / Seat</th>
                                 <th>Actions</th>
@@ -430,8 +730,8 @@
                                     <tr>
                                         <td><strong>#${t.trainNumber}</strong></td>
                                         <td>${escapeHtml(t.trainName)}</td>
-                                        <td>${escapeHtml(t.source)}</td>
-                                        <td>${escapeHtml(t.destination)}</td>
+                                        <td>${escapeHtml(stationLabel(t, "source"))}<br>${renderScheduleTime(t.departureTime)}</td>
+                                        <td>${escapeHtml(stationLabel(t, "destination"))}<br>${renderScheduleTime(t.arrivalTime, arrivesNextDay(t))}</td>
                                         <td>
                                             <strong>${t.availableSeats}</strong> / ${t.totalSeats}
                                             <span class="badge ${badge.cls}" style="margin-left:6px;">${badge.label}</span>
@@ -440,7 +740,7 @@
                                         <td>
                                             <div class="table-actions">
                                                 <button type="button" class="btn btn-outline btn-sm" data-view-train="${t.trainNumber}">View Details</button>
-                                                <button type="button" class="btn btn-primary btn-sm" data-book-train="${t.trainNumber}" ${t.availableSeats === 0 ? "disabled" : ""}>Book</button>
+                                                <button type="button" class="btn btn-primary btn-sm" data-book-train="${t.trainNumber}">${bookingActionLabel(t)}</button>
                                             </div>
                                         </td>
                                     </tr>
@@ -451,51 +751,31 @@
                 </div>
             `;
         } else {
-            container.className = "trains-grid";
             container.innerHTML = list.map((t) => {
                 const badge = getSeatBadge(t);
-                const pct = t.totalSeats > 0 ? Math.round((t.availableSeats / t.totalSeats) * 100) : 0;
-                const fillClass = t.availableSeats === 0 ? "full" : pct <= 25 ? "low" : "";
                 return `
                     <article class="train-card">
                         <div class="train-card-top">
-                            <div>
-                                <span class="train-num-badge">Train #${t.trainNumber}</span>
+                            <div class="train-card-heading">
                                 <h3>${escapeHtml(t.trainName)}</h3>
+                                <span class="train-card-number">#${t.trainNumber}</span>
                             </div>
-                            <div class="fare-tag">
-                                <strong>${formatCurrency(t.farePerSeat)}</strong>
-                                <span>per seat</span>
-                            </div>
+                            <span class="badge ${badge.cls}">${badge.label}</span>
                         </div>
 
-                        <div class="route-banner">
-                            <div class="station-point">
-                                <span>Source</span>
-                                <strong>${escapeHtml(t.source)}</strong>
-                            </div>
-                            <div class="route-arrow">&bull;&mdash;&rarr;</div>
-                            <div class="station-point" style="text-align:right;">
-                                <span>Destination</span>
-                                <strong>${escapeHtml(t.destination)}</strong>
-                            </div>
-                        </div>
+                        ${renderTrainSchedule(t)}
 
-                        <div class="seat-progress-block">
-                            <div class="seat-meta">
-                                <span>Available Seats: <strong>${t.availableSeats} / ${t.totalSeats}</strong></span>
-                                <span class="badge ${badge.cls}">${badge.label}</span>
+                        <div class="train-card-footer">
+                            <div class="train-card-availability">
+                                <span>${t.availableSeats} / ${t.totalSeats} seats available${waitlistCountLabel(t)}</span>
+                                <button type="button" class="train-details-link" data-view-train="${t.trainNumber}">View details</button>
                             </div>
-                            <div class="progress-track">
-                                <div class="progress-fill ${fillClass}" style="width: ${pct}%"></div>
+                            <div class="train-card-booking">
+                                <p class="fare-tag"><strong>${formatCurrency(t.farePerSeat)}</strong> <span>/ seat</span></p>
+                                <button type="button" class="btn btn-primary btn-sm" data-book-train="${t.trainNumber}">
+                                    ${bookingActionLabel(t)}
+                                </button>
                             </div>
-                        </div>
-
-                        <div class="train-card-actions">
-                            <button type="button" class="btn btn-outline" data-view-train="${t.trainNumber}">View Details</button>
-                            <button type="button" class="btn btn-primary" data-book-train="${t.trainNumber}" ${t.availableSeats === 0 ? "disabled" : ""}>
-                                ${t.availableSeats === 0 ? "Train Full" : "Book Ticket"}
-                            </button>
                         </div>
                     </article>
                 `;
@@ -511,12 +791,76 @@
         });
     }
 
+    function renderSeatAvailability(trains, emptyLabel) {
+        let total = 0;
+        let available = 0;
+        for (const train of trains) {
+            total += train.totalSeats;
+            available += train.availableSeats;
+        }
+
+        const hasSeats = total > 0;
+        const availableShare = hasSeats ? available / total : 0;
+        const chart = document.getElementById("seatAvailabilityChart");
+        chart.classList.toggle("has-seats", hasSeats);
+        chart.style.setProperty("--available-share", `${availableShare * 100}%`);
+        document.getElementById("seatAvailabilityPercent").textContent = hasSeats ? seatPercentFormat.format(availableShare) : "—";
+        document.getElementById("seatAvailabilityLabel").textContent = hasSeats ? "Seats available" : emptyLabel;
+        document.getElementById("seatAvailabilityAvailable").textContent = hasSeats ? seatCountFormat.format(available) : "—";
+        document.getElementById("seatAvailabilityBooked").textContent = hasSeats ? seatCountFormat.format(total - available) : "—";
+    }
+
+    function renderTrainSchedule(train) {
+        const label = formatJourneyDuration(train.durationMinutes);
+        return `
+            <div class="train-schedule">
+                <div class="schedule-station">
+                    ${renderScheduleTime(train.departureTime)}
+                    <span>${escapeHtml(stationLabel(train, "source"))}</span>
+                </div>
+                <div class="schedule-line">${label ? `<span>${label}</span>` : ""}</div>
+                <div class="schedule-station schedule-arrival">
+                    ${renderScheduleTime(train.arrivalTime, arrivesNextDay(train))}
+                    <span>${escapeHtml(stationLabel(train, "destination"))}</span>
+                </div>
+            </div>
+        `;
+    }
+
+    function formatJourneyDuration(minutes) {
+        if (!Number.isFinite(minutes)) return "";
+        return `${Math.floor(minutes / 60)}h ${minutes % 60}m`;
+    }
+
+    function arrivesNextDay(train) {
+        return train.departureTime && train.arrivalTime && train.arrivalTime < train.departureTime;
+    }
+
+    function renderScheduleTime(time, nextDay) {
+        const day = nextDay ? `<small title="Arrives the next day">+1 day</small>` : "";
+        return time ? `<time datetime="${escapeHtml(time)}">${escapeHtml(time)}</time>${day}` : "&mdash;";
+    }
+
     function getSeatBadge(train) {
         if (train.availableSeats === 0) return { cls: "badge-full", label: "Full" };
+        if (!getBookableSeats(train)) return { cls: "badge-limited", label: "Waitlist open" };
         if (train.availableSeats <= Math.max(10, Math.floor(train.totalSeats * 0.2))) {
             return { cls: "badge-limited", label: "Filling Fast" };
         }
         return { cls: "badge-available", label: "Available" };
+    }
+
+    function getBookableSeats(train) {
+        return train.bookableSeats ?? train.availableSeats;
+    }
+
+    function bookingActionLabel(train, passengerCount = 1) {
+        return getBookableSeats(train) < passengerCount ? "Join waitlist" : "Book ticket";
+    }
+
+    function waitlistCountLabel(train) {
+        const count = train.waitlistedBookings;
+        return count > 0 ? ` · ${count} ${count === 1 ? "booking" : "bookings"} in queue` : "";
     }
 
     // =======================================================
@@ -535,7 +879,7 @@
     async function openTrainDetails(trainNumber) {
         navigateTo("train-details");
         const container = document.getElementById("trainDetailsContainer");
-        container.innerHTML = `<div class="card empty-state"><p>Fetching live train &amp; seat availability...</p></div>`;
+        container.innerHTML = `<div class="card empty-state"><p>Loading train details…</p></div>`;
 
         try {
             const [train, availability] = await Promise.all([
@@ -556,17 +900,16 @@
                         <div>
                             <span class="train-num-badge">Train #${train.trainNumber}</span>
                             <h2 style="font-size:1.65rem; color:var(--navy-900); margin-top:4px;">${escapeHtml(train.trainName)}</h2>
-                            <p style="color:var(--slate-600); margin-top:4px;">
-                                Route: <strong>${escapeHtml(train.source)}</strong> &rarr; <strong>${escapeHtml(train.destination)}</strong>
-                            </p>
                         </div>
                         <div style="text-align:right;">
                             <span class="badge ${badge.cls}" style="font-size:0.85rem; padding:6px 14px;">${badge.label}</span>
-                            <div style="margin-top:8px; font-size:1.35rem; font-weight:800; color:var(--orange-600);">
+                            <div style="margin-top:8px; font-size:1.35rem; font-weight:800; color:var(--blue-700);">
                                 ${formatCurrency(train.farePerSeat)} <span style="font-size:0.82rem; font-weight:500; color:var(--slate-500);">/ seat</span>
                             </div>
                         </div>
                     </div>
+
+                    ${renderTrainSchedule(train)}
 
                     <div class="details-grid">
                         <div class="detail-stat-box">
@@ -589,7 +932,7 @@
 
                     <div class="seat-progress-block" style="margin-bottom:24px;">
                         <div class="seat-meta">
-                            <span>Remaining Seat Ratio</span>
+                            <span>Remaining seats${waitlistCountLabel(train)}</span>
                             <strong>${pct}% Available</strong>
                         </div>
                         <div class="progress-track" style="height:10px;">
@@ -598,8 +941,8 @@
                     </div>
 
                     <div class="header-actions">
-                        <button type="button" class="btn btn-primary btn-lg" id="detailBookNowBtn" ${train.availableSeats === 0 ? "disabled" : ""}>
-                            ${train.availableSeats === 0 ? "No Seats Remaining" : "Book Tickets on This Train"}
+                        <button type="button" class="btn btn-primary btn-lg" id="detailBookNowBtn">
+                            ${bookingActionLabel(train)}
                         </button>
                         <button type="button" class="btn btn-outline btn-lg" id="detailRefreshBtn">Refresh Availability</button>
                     </div>
@@ -649,6 +992,8 @@
     }
 
     function startBookingForTrain(trainNumber) {
+        if (!requireAccount(() => startBookingForTrain(trainNumber), "Sign in to continue with this train.")) return;
+        const revision = state.accountRevision;
         navigateTo("book");
         const confirmationPanel = document.getElementById("bookingConfirmationPanel");
         const workspace = document.getElementById("bookingWorkspace");
@@ -656,6 +1001,7 @@
         workspace.classList.remove("hidden");
 
         refreshTrains().then(() => {
+            if (revision !== state.accountRevision) return;
             populateTrainSelect(trainNumber);
             updateSelectedTrainBanner();
             updateFarePreview();
@@ -669,7 +1015,7 @@
         select.innerHTML = `<option value="">-- Select a Train --</option>` +
             state.trains.map((t) => `
                 <option value="${t.trainNumber}">
-                    #${t.trainNumber} — ${escapeHtml(t.trainName)} (${escapeHtml(t.source)} → ${escapeHtml(t.destination)}) [${t.availableSeats} seats left | ${formatCurrency(t.farePerSeat)}]
+                    #${t.trainNumber} — ${escapeHtml(t.trainName)} (${escapeHtml(trainRouteLabel(t))}) [${getBookableSeats(t) ? `${getBookableSeats(t)} seats left` : "Waitlist"}]
                 </option>
             `).join("");
 
@@ -679,10 +1025,24 @@
         updateSelectedTrainBanner();
     }
 
-    function updateSelectedTrainBanner() {
+    function getSelectedBookingTrain() {
         const select = document.getElementById("bookTrainSelect");
+        return state.trains.find((train) => String(train.trainNumber) === select.value);
+    }
+
+    function updateSelectedTrainBanner() {
         const banner = document.getElementById("selectedTrainBanner");
-        const train = state.trains.find((t) => String(t.trainNumber) === select.value);
+        const train = getSelectedBookingTrain();
+        const count = state.passengers.length;
+        const waitlisted = train && count <= train.totalSeats && count > getBookableSeats(train);
+        const notice = document.getElementById("bookingWaitlistNotice");
+        notice.classList.toggle("hidden", !waitlisted);
+        notice.textContent = waitlisted
+            ? "Your group will join the queue if seats are still unavailable when you submit. The fare is recorded only once the whole group is confirmed."
+            : "";
+        document.getElementById("summaryFareLabel").textContent = waitlisted ? "Fare if confirmed" : "Total fare";
+        const submit = document.getElementById("confirmBookingBtn");
+        if (!submit.disabled) submit.textContent = waitlisted ? "Join waitlist" : "Confirm & Book Ticket";
 
         if (!train) {
             banner.classList.add("hidden");
@@ -694,22 +1054,22 @@
         }
 
         banner.classList.remove("hidden");
-        const count = state.passengers.length;
-        const insufficient = count > train.availableSeats;
         banner.innerHTML = `
             <div>
                 <strong>#${train.trainNumber} ${escapeHtml(train.trainName)}</strong>
-                <span> &bull; ${escapeHtml(train.source)} &rarr; ${escapeHtml(train.destination)}</span>
-                ${insufficient ? `<div style="color:var(--red-700); font-weight:600; margin-top:4px;">Insufficient seats: requested ${count}, only ${train.availableSeats} available.</div>` : ""}
+                <div>${escapeHtml(trainRouteLabel(train))}</div>
+                ${train.departureTime && train.arrivalTime ?
+                    `<div>${renderScheduleTime(train.departureTime)} &rarr; ${renderScheduleTime(train.arrivalTime, arrivesNextDay(train))}</div>` : ""}
+                ${count > train.totalSeats ? `<div class="field-error">This train can seat at most ${train.totalSeats} passengers in one booking.</div>` : ""}
             </div>
             <div>
-                <span class="badge ${getSeatBadge(train).cls}">${train.availableSeats} / ${train.totalSeats} seats available</span>
+                <span class="badge ${getSeatBadge(train).cls}">${train.availableSeats} / ${train.totalSeats} seats available${waitlistCountLabel(train)}</span>
             </div>
         `;
 
         document.getElementById("summaryTrainName").textContent = `#${train.trainNumber} ${train.trainName}`;
-        document.getElementById("summaryRoute").textContent = `${train.source} → ${train.destination}`;
-        document.getElementById("summarySeats").textContent = `${train.availableSeats} / ${train.totalSeats}`;
+        document.getElementById("summaryRoute").textContent = trainRouteLabel(train);
+        document.getElementById("summarySeats").textContent = `${getBookableSeats(train)} / ${train.totalSeats}`;
     }
 
     function renderPassengerRows() {
@@ -830,12 +1190,21 @@
 
     async function handleBookingSubmit(e) {
         e.preventDefault();
+        if (!requireAccount(() => navigateTo("book"))) return;
+        const revision = state.accountRevision;
+        const btn = document.getElementById("confirmBookingBtn");
+        if (btn.disabled) return;
         const errorBanner = document.getElementById("bookingFormError");
         errorBanner.classList.add("hidden");
 
-        const trainNumberStr = document.getElementById("bookTrainSelect").value;
-        if (!trainNumberStr) {
+        const train = getSelectedBookingTrain();
+        if (!train) {
             showBookingError("Please select a train before confirming your booking.");
+            return;
+        }
+        const count = state.passengers.length;
+        if (count > train.totalSeats) {
+            showBookingError(`This train can seat at most ${train.totalSeats} passengers in one booking.`);
             return;
         }
 
@@ -852,13 +1221,15 @@
             return;
         }
 
-        const btn = document.getElementById("confirmBookingBtn");
+        const allowWaitlist = count > getBookableSeats(train);
+        const journeyDate = document.getElementById("bookJourneyDate").value || state.selectedJourneyDate;
         btn.disabled = true;
-        btn.textContent = "Processing Booking...";
+        btn.textContent = allowWaitlist ? "Joining waitlist…" : "Booking…";
 
         try {
             const payload = {
-                trainNumber: Number(trainNumberStr),
+                trainNumber: train.trainNumber,
+                allowWaitlist,
                 passengers: state.passengers.map((p) => ({
                     name: p.name.trim(),
                     age: Number(p.age),
@@ -872,15 +1243,19 @@
                 body: JSON.stringify(payload)
             });
 
-            showToast(`Booking confirmed! PNR: ${booking.pnrNumber}`, "success");
+            const outcome = isWaitlisted(booking) ? "Added to waitlist" : "Booking confirmed";
+            showToast(`${outcome}. PNR ${booking.pnrNumber}`, "success");
             await refreshTrains();
-            await refreshHomeMetrics();
-            renderBookingConfirmation(booking);
+            if (revision === state.accountRevision) renderBookingConfirmation(booking, journeyDate);
         } catch (err) {
+            if (err.name === "AbortError" || revision !== state.accountRevision) return;
             showBookingError(err.message);
+            await refreshTrains();
         } finally {
-            btn.disabled = false;
-            btn.textContent = "Confirm & Book Ticket";
+            if (revision === state.accountRevision) {
+                btn.disabled = false;
+                updateSelectedTrainBanner();
+            }
         }
     }
 
@@ -890,20 +1265,19 @@
         errorBanner.classList.remove("hidden");
     }
 
-    function renderBookingConfirmation(booking) {
+    function renderBookingConfirmation(booking, journeyDate) {
         const workspace = document.getElementById("bookingWorkspace");
         const panel = document.getElementById("bookingConfirmationPanel");
-        const journeyDate = document.getElementById("bookJourneyDate").value || state.selectedJourneyDate;
+        const waitlisted = isWaitlisted(booking);
 
         workspace.classList.add("hidden");
         panel.classList.remove("hidden");
         panel.innerHTML = `
-            <div class="card confirmation-card">
+            <div class="card confirmation-card${waitlisted ? " waitlist-confirmation" : ""}">
                 <div class="confirmation-header">
                     <div>
-                        <span class="badge badge-confirmed" style="margin-bottom:8px;">BOOKING CONFIRMED</span>
-                        <h2 style="color:var(--navy-900);">Your Ticket is Confirmed!</h2>
-                        <p class="muted-text">Generated by Core Java BookingManager &amp; FareCalculator</p>
+                        <h2 style="color:var(--navy-900);">${waitlisted ? "Added to waitlist" : "Booking confirmed"}</h2>
+                        ${waitlisted ? renderBookingStatusBadge(booking) : ""}
                     </div>
                     <div class="pnr-highlight-box">
                         <div>
@@ -960,29 +1334,25 @@
 
     async function lookupPnrStatus(pnr) {
         const container = document.getElementById("pnrResultContainer");
-        container.innerHTML = `<div class="card empty-state"><p>Searching PNR ${escapeHtml(pnr)}...</p></div>`;
+        container.innerHTML = `<div class="card empty-state"><p>Looking up PNR ${escapeHtml(pnr)}…</p></div>`;
 
         try {
             const booking = await apiRequest(`/bookings/${encodeURIComponent(pnr)}`);
-            const isConfirmed = booking.bookingStatus === "CONFIRMED";
 
             container.innerHTML = `
                 <div class="card details-hero-card">
                     <div class="details-top">
                         <div>
-                            <span class="eyebrow">PNR Lookup Result</span>
                             <h2 style="color:var(--navy-900);">PNR #${booking.pnrNumber}</h2>
                         </div>
-                        <span class="badge ${isConfirmed ? "badge-confirmed" : "badge-cancelled"}" style="font-size:0.9rem; padding:7px 14px;">
-                            ${escapeHtml(booking.bookingStatus)}
-                        </span>
+                        ${renderBookingStatusBadge(booking)}
                     </div>
 
                     ${renderBookingDetailBody(booking)}
 
-                    ${isConfirmed ? `
+                    ${canCancelBooking(booking) ? `
                         <div class="header-actions" style="margin-top:20px;">
-                            <button type="button" class="btn btn-danger" id="pnrToCancelBtn">Cancel This Ticket</button>
+                            <button type="button" class="btn btn-danger" id="pnrToCancelBtn">${isWaitlisted(booking) ? "Leave waitlist" : "Cancel ticket"}</button>
                         </div>
                     ` : ""}
                 </div>
@@ -997,6 +1367,7 @@
                 });
             }
         } catch (err) {
+            if (err.name === "AbortError") return;
             container.innerHTML = `
                 <div class="alert alert-error">${escapeHtml(err.message)}</div>
             `;
@@ -1020,13 +1391,14 @@
 
     async function lookupCancelBooking(pnr) {
         const container = document.getElementById("cancelResultContainer");
-        container.innerHTML = `<div class="card empty-state"><p>Loading booking #${escapeHtml(pnr)}...</p></div>`;
+        container.innerHTML = `<div class="card empty-state"><p>Loading booking #${escapeHtml(pnr)}…</p></div>`;
 
         try {
             const booking = await apiRequest(`/bookings/${encodeURIComponent(pnr)}`);
             state.currentCancelBooking = booking;
             renderCancelBookingCard(booking);
         } catch (err) {
+            if (err.name === "AbortError") return;
             state.currentCancelBooking = null;
             container.innerHTML = `<div class="alert alert-error">${escapeHtml(err.message)}</div>`;
         }
@@ -1034,27 +1406,23 @@
 
     function renderCancelBookingCard(booking, statusBannerHtml = "") {
         const container = document.getElementById("cancelResultContainer");
-        const isConfirmed = booking.bookingStatus === "CONFIRMED";
 
         container.innerHTML = `
             ${statusBannerHtml}
             <div class="card details-hero-card">
                 <div class="details-top">
                     <div>
-                        <span class="eyebrow">Booking Found</span>
                         <h2 style="color:var(--navy-900);">PNR #${booking.pnrNumber}</h2>
                     </div>
-                    <span class="badge ${isConfirmed ? "badge-confirmed" : "badge-cancelled"}" style="font-size:0.9rem; padding:7px 14px;">
-                        ${escapeHtml(booking.bookingStatus)}
-                    </span>
+                    ${renderBookingStatusBadge(booking)}
                 </div>
 
                 ${renderBookingDetailBody(booking)}
 
                 <div class="header-actions" style="margin-top:22px;">
-                    ${isConfirmed
-                        ? `<button type="button" class="btn btn-danger btn-lg" id="openCancelModalBtn">Cancel Ticket</button>`
-                        : `<span class="alert alert-info" style="margin:0;">This ticket is already cancelled. Seats have been restored.</span>`
+                    ${canCancelBooking(booking)
+                        ? `<button type="button" class="btn btn-danger btn-lg" id="openCancelModalBtn">${isWaitlisted(booking) ? "Leave waitlist" : "Cancel ticket"}</button>`
+                        : `<span class="alert alert-info" style="margin:0;">This booking has already been cancelled.</span>`
                     }
                 </div>
             </div>
@@ -1071,7 +1439,9 @@
         document.getElementById("cancelModalMessage").innerHTML = `
             Are you sure you want to cancel <strong>PNR #${booking.pnrNumber}</strong> on
             <strong>${escapeHtml(booking.train.trainName)}</strong>?<br><br>
-            This will release <strong>${booking.passengerCount} seat(s)</strong> back to the train's available seat pool.
+            ${isWaitlisted(booking)
+                ? "This removes your group from the waitlist."
+                : `This releases <strong>${booking.passengerCount} ${booking.passengerCount === 1 ? "seat" : "seats"}</strong> and may confirm groups on the waitlist.`}
         `;
         document.getElementById("cancelModal").classList.remove("hidden");
     }
@@ -1083,6 +1453,7 @@
 
     async function executeTicketCancellation() {
         if (!state.pendingCancelPnr) return;
+        const revision = state.accountRevision;
         const pnr = state.pendingCancelPnr;
         const confirmBtn = document.getElementById("confirmCancelModalBtn");
         confirmBtn.disabled = true;
@@ -1096,8 +1467,8 @@
             closeCancelModal();
             showToast(res.message, "success");
             await refreshTrains();
+            if (revision !== state.accountRevision) return;
             populateTrainSelect();
-            await refreshHomeMetrics();
 
             if (document.getElementById("section-cancel").classList.contains("active")) {
                 renderCancelBookingCard(
@@ -1109,11 +1480,14 @@
                 await loadAllBookings();
             }
         } catch (err) {
+            if (err.name === "AbortError" || revision !== state.accountRevision) return;
             closeCancelModal();
             showToast(err.message, "error");
         } finally {
-            confirmBtn.disabled = false;
-            confirmBtn.textContent = "Yes, Cancel Ticket";
+            if (revision === state.accountRevision) {
+                confirmBtn.disabled = false;
+                confirmBtn.textContent = "Confirm cancellation";
+            }
         }
     }
 
@@ -1122,6 +1496,36 @@
     // =======================================================
     function bindBookingsEvents() {
         document.getElementById("refreshBookingsBtn").addEventListener("click", loadAllBookings);
+        document.getElementById("claimBookingForm").addEventListener("submit", claimExistingBooking);
+    }
+
+    async function claimExistingBooking(event) {
+        event.preventDefault();
+        const button = document.getElementById("claimBookingBtn");
+        if (button.disabled) return;
+        const revision = state.accountRevision;
+        const form = event.currentTarget;
+        setAccountMessage("claimBookingError", "");
+        button.disabled = true;
+        try {
+            await apiRequest("/bookings/claim", {
+                method: "POST",
+                body: JSON.stringify({
+                    pnrNumber: document.getElementById("claimPnr").value.trim(),
+                    phoneNumber: document.getElementById("claimPhone").value.trim()
+                })
+            });
+            form.reset();
+            document.getElementById("claimBookingPanel").open = false;
+            showToast("Ticket added to your account.", "success");
+            await loadAllBookings();
+        } catch (err) {
+            if (err.name !== "AbortError" && revision === state.accountRevision) {
+                setAccountMessage("claimBookingError", err.message);
+            }
+        } finally {
+            if (revision === state.accountRevision) button.disabled = false;
+        }
     }
 
     // =======================================================
@@ -1211,24 +1615,26 @@
     }
 
     async function loadAllBookings() {
+        if (!state.account) return;
         const container = document.getElementById("myBookingsContainer");
-        container.innerHTML = `<div class="card empty-state"><p>Loading bookings...</p></div>`;
+        container.innerHTML = `<div class="card empty-state"><p>Loading bookings…</p></div>`;
 
         try {
             const bookings = await apiRequest("/bookings");
 
             const confirmedCount = bookings.filter((b) => b.bookingStatus === "CONFIRMED").length;
+            const waitlistedCount = bookings.filter(isWaitlisted).length;
             const cancelledCount = bookings.filter((b) => b.bookingStatus === "CANCELLED").length;
             document.getElementById("statTotalBookings").textContent = String(bookings.length);
             document.getElementById("statConfirmedBookings").textContent = String(confirmedCount);
+            document.getElementById("statWaitlistedBookings").textContent = String(waitlistedCount);
             document.getElementById("statCancelledBookings").textContent = String(cancelledCount);
 
             if (!bookings.length) {
                 container.innerHTML = `
                     <div class="card empty-state">
-                        <h3>No Bookings Yet</h3>
-                        <p>Once you book a train ticket, your PNR and passenger records will appear here.</p>
-                        <button type="button" class="btn btn-primary" id="emptyBookBtn">Book Your First Ticket</button>
+                        <h3>No bookings yet</h3>
+                        <button type="button" class="btn btn-primary" id="emptyBookBtn">Book a ticket</button>
                     </div>
                 `;
                 document.getElementById("emptyBookBtn").addEventListener("click", () => navigateTo("book"));
@@ -1251,7 +1657,6 @@
                         </thead>
                         <tbody>
                             ${bookings.map((b) => {
-                                const isConfirmed = b.bookingStatus === "CONFIRMED";
                                 const names = b.passengers.map((p) => escapeHtml(p.name)).join(", ");
                                 return `
                                     <tr>
@@ -1260,22 +1665,18 @@
                                             <strong>${escapeHtml(b.train.trainName)}</strong><br>
                                             <span class="muted-text">Train #${b.train.trainNumber}</span>
                                         </td>
-                                        <td>${escapeHtml(b.train.source)} &rarr; ${escapeHtml(b.train.destination)}</td>
+                                        <td>${escapeHtml(trainRouteLabel(b.train))}</td>
                                         <td>
-                                            <strong>${b.passengerCount}</strong> passenger(s)<br>
-                                            <span class="muted-text">${names}</span>
+                                            <strong>${b.passengerCount}</strong> ${b.passengerCount === 1 ? "passenger" : "passengers"}
+                                            ${names ? `<br><span class="muted-text">${names}</span>` : ""}
                                         </td>
                                         <td><strong>${formatCurrency(b.totalFare)}</strong></td>
-                                        <td>
-                                            <span class="badge ${isConfirmed ? "badge-confirmed" : "badge-cancelled"}">
-                                                ${escapeHtml(b.bookingStatus)}
-                                            </span>
-                                        </td>
+                                        <td>${renderBookingStatusBadge(b)}</td>
                                         <td>
                                             <div class="table-actions">
                                                 <button type="button" class="btn btn-outline btn-sm" data-pnr-view="${b.pnrNumber}">Details</button>
-                                                ${isConfirmed
-                                                    ? `<button type="button" class="btn btn-danger btn-sm" data-pnr-cancel="${b.pnrNumber}">Cancel</button>`
+                                                ${canCancelBooking(b)
+                                                    ? `<button type="button" class="btn btn-danger btn-sm" data-pnr-cancel="${b.pnrNumber}">${isWaitlisted(b) ? "Leave waitlist" : "Cancel"}</button>`
                                                     : ""
                                                 }
                                             </div>
@@ -1307,6 +1708,7 @@
                 });
             });
         } catch (err) {
+            if (err.name === "AbortError") return;
             container.innerHTML = `<div class="alert alert-error">${escapeHtml(err.message)}</div>`;
         }
     }
@@ -1314,8 +1716,27 @@
     // =======================================================
     // Shared Renderers & Utilities
     // =======================================================
+    function isWaitlisted(booking) {
+        return booking.bookingStatus === "WAITLISTED";
+    }
+
+    function canCancelBooking(booking) {
+        return booking.bookingStatus === "CONFIRMED" || isWaitlisted(booking);
+    }
+
+    function renderBookingStatusBadge(booking) {
+        if (isWaitlisted(booking)) {
+            const position = booking.waitlistPosition ? ` · Position ${escapeHtml(booking.waitlistPosition)}` : "";
+            return `<span class="badge badge-waitlisted">Waitlisted${position}</span>`;
+        }
+        return booking.bookingStatus === "CONFIRMED"
+            ? `<span class="badge badge-confirmed">Confirmed</span>`
+            : `<span class="badge badge-cancelled">${escapeHtml(booking.bookingStatus)}</span>`;
+    }
+
     function renderBookingDetailBody(booking, journeyDate) {
         return `
+            ${isWaitlisted(booking) ? `<p class="alert alert-info">Keep this PNR to check your status. The fare is recorded only when seats are confirmed for the whole group.</p>` : ""}
             <div class="details-grid" style="margin-bottom:20px;">
                 <div class="detail-stat-box">
                     <span>Train</span>
@@ -1323,15 +1744,15 @@
                 </div>
                 <div class="detail-stat-box">
                     <span>Route</span>
-                    <strong>${escapeHtml(booking.train.source)} &rarr; ${escapeHtml(booking.train.destination)}</strong>
+                    <strong>${escapeHtml(trainRouteLabel(booking.train))}</strong>
                 </div>
                 <div class="detail-stat-box">
                     <span>Passengers</span>
                     <strong>${booking.passengerCount}</strong>
                 </div>
                 <div class="detail-stat-box">
-                    <span>Total Fare</span>
-                    <strong style="color:var(--orange-600);">${formatCurrency(booking.totalFare)}</strong>
+                    <span>${isWaitlisted(booking) ? "Fare recorded" : "Total fare"}</span>
+                    <strong style="color:var(--blue-700);">${formatCurrency(booking.totalFare)}</strong>
                 </div>
             </div>
             ${journeyDate ? `<p class="muted-text" style="margin-bottom:14px;">Selected Journey Date: <strong>${escapeHtml(journeyDate)}</strong></p>` : ""}
